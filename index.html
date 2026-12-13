@@ -1894,6 +1894,9 @@ function doPost(e) {
                     if (data.gasWebhookUrl !== previousUrl && typeof refreshRingkasanFromGoogleSheets === 'function') {
                         refreshRingkasanFromGoogleSheets(true);
                     }
+                    if (typeof syncUsersFromGoogleSheets === 'function') {
+                        syncUsersFromGoogleSheets();
+                    }
                 }
                 if (typeof data.isAdminLocked === 'boolean' && typeof applySharedAdminLock === 'function') {
                     applySharedAdminLock(data.isAdminLocked);
@@ -1906,163 +1909,129 @@ function doPost(e) {
             try {
                 const app = initializeApp(firebaseConfig);
                 const auth = getAuth(app);
+                const db = getFirestore(app);
+                const rtdb = getDatabase(app);
 
-                try {
-                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-                        await signInWithCustomToken(auth, __initial_auth_token);
-                    } else {
-                        await signInAnonymously(auth);
-                    }
-                } catch (authErr) {
-                    console.warn('Amaran Auth (meneruskan sambungan awam jika peraturan membenarkan):', authErr.code);
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth).catch(() => {});
                 }
 
-                const db = getFirestore(app);
-                const rtdb = firebaseConfig.databaseURL ? getDatabase(app) : null;
-
-                const configDocRef = hasEnvConfig
-                    ? doc(db, 'artifacts', appId, 'public', 'data', 'usim_system_config', 'global_settings')
-                    : doc(db, 'usim_system_config', 'global_settings');
-                const rtdbConfigRef = rtdb ? ref(rtdb, 'usim_system_config/global_settings') : null;
-
-                let cloudConnected = false;
-                const markCloudOnline = (sourceLabel) => {
-                    cloudConnected = true;
-                    if (badge) {
-                        badge.textContent = `Awan Aktif (${sourceLabel})`;
-                        badge.className = 'px-2 py-0.5 rounded bg-emerald-100 text-usim-teal text-[10px] font-bold';
-                    }
-                    if (loginStatus) {
-                        loginStatus.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-500"></span><span>Awan Aktif (${sourceLabel})</span>`;
-                    }
-                };
-
-                window.persistSharedCloudConfig = async function(updates) {
-                    const payload = {
-                        ...updates,
-                        updatedAt: new Date().toISOString(),
-                        updatedBy: auth.currentUser ? auth.currentUser.uid : 'public_admin'
-                    };
-                    let savedAnywhere = false;
-                    let lastError = null;
-
-                    try {
-                        await setDoc(configDocRef, payload, { merge: true });
-                        savedAnywhere = true;
-                        markCloudOnline('Firestore');
-                    } catch (err) {
-                        lastError = err;
-                        console.warn('Firestore tulis gagal:', err.code || err.message);
-                    }
-
-                    if (rtdbConfigRef) {
-                        try {
-                            const currentUrl = typeof getGasWebhookUrl === 'function' ? getGasWebhookUrl() : '';
-                            const currentLock = typeof isAdminLocked !== 'undefined' ? Boolean(isAdminLocked) : false;
-                            const currentUsers = typeof userAccounts !== 'undefined' ? userAccounts : [];
-                            await set(rtdbConfigRef, {
-                                gasWebhookUrl: updates.gasWebhookUrl !== undefined ? updates.gasWebhookUrl : currentUrl,
-                                isAdminLocked: updates.isAdminLocked !== undefined ? updates.isAdminLocked : currentLock,
-                                userAccounts: updates.userAccounts !== undefined ? updates.userAccounts : currentUsers,
-                                updatedAt: payload.updatedAt
-                            });
-                            savedAnywhere = true;
-                            markCloudOnline('Realtime DB');
-                        } catch (rtdbErr) {
-                            lastError = rtdbErr;
-                            console.warn('Realtime DB tulis gagal:', rtdbErr.code || rtdbErr.message);
-                        }
-                    }
-
-                    if (!savedAnywhere && lastError && typeof showToast === 'function') {
-                        showToast('Sekatan Firebase (' + (lastError.code || lastError.message) + '). Sila semak Rules di Firebase Console.', 'error');
-                    }
-                };
-
-                onSnapshot(configDocRef, (snapshot) => {
-                    markCloudOnline('Firestore');
+                const rtdbRef = ref(rtdb, 'usim_system_config/global_settings');
+                onValue(rtdbRef, (snapshot) => {
                     if (snapshot.exists()) {
-                        applyIncomingCloudData(snapshot.data());
+                        applyIncomingCloudData(snapshot.val());
                     }
                 }, (err) => {
-                    console.warn('Firestore baca gagal:', err.code || err.message);
-                    if (!cloudConnected && badge) {
-                        badge.textContent = `Ralat Awan (${err.code || 'Semak Rules'})`;
-                        badge.className = 'px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-bold';
-                    }
+                    console.warn('RTDB listener warning:', err);
                 });
 
-                if (rtdbConfigRef) {
-                    onValue(rtdbConfigRef, (snapshot) => {
-                        markCloudOnline('Awan Aktif');
-                        if (snapshot.exists()) {
-                            applyIncomingCloudData(snapshot.val());
-                        }
-                    }, (err) => {
-                        console.warn('Realtime DB baca gagal:', err.code || err.message);
-                    });
+                const fsDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'usim_system_config', 'global_settings');
+                onSnapshot(fsDocRef, (snap) => {
+                    if (snap.exists()) {
+                        applyIncomingCloudData(snap.data());
+                    }
+                }, (err) => {
+                    console.warn('Firestore listener warning:', err);
+                });
+
+                window.persistSharedCloudConfig = async function(partialData) {
+                    const payload = {
+                        ...partialData,
+                        updatedAt: new Date().toISOString()
+                    };
+                    const tasks = [];
+                    tasks.push(set(rtdbRef, {
+                        gasWebhookUrl: typeof getGasWebhookUrl === 'function' ? getGasWebhookUrl() : '',
+                        isAdminLocked: typeof isAdminLocked !== 'undefined' ? isAdminLocked : false,
+                        userAccounts: typeof userAccounts !== 'undefined' ? userAccounts : [],
+                        ...payload
+                    }).catch(e => console.warn('RTDB write err:', e)));
+
+                    tasks.push(setDoc(fsDocRef, payload, { merge: true }).catch(e => console.warn('FS write err:', e)));
+                    await Promise.all(tasks);
+                };
+
+                if (badge) {
+                    badge.textContent = 'Awan Aktif (Realtime DB)';
+                    badge.className = 'px-2 py-0.5 rounded bg-emerald-100 text-usim-teal text-[10px] font-bold';
+                }
+                if (loginStatus) {
+                    loginStatus.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-500"></span><span>Awan Aktif &amp; Sedia</span>';
+                }
+                if (hint) {
+                    hint.textContent = 'Sambungan awan berjaya. Sebarang perubahan URL Web App atau akaun pengguna akan disegerakkan ke semua peranti secara automatik.';
                 }
             } catch (err) {
-                console.warn('Penyegerakan awan tidak aktif:', err);
+                console.warn('Cloud init fallback to local:', err);
                 if (badge) {
-                    badge.textContent = `Mod Fail (${err.code || 'Luar Talian'})`;
+                    badge.textContent = 'Mod Fail / Terbenam';
                     badge.className = 'px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold';
                 }
                 if (loginStatus) {
-                    loginStatus.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-500"></span><span>Mod Luar Talian</span>`;
-                }
-                if (hint) {
-                    hint.innerHTML = `Sambungan awan gagal (<code>${err.message}</code>). Pastikan <strong>Anonymous Auth</strong> dan <strong>Firestore / Realtime Database Rules</strong> diaktifkan di Firebase Console.`;
+                    loginStatus.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-500"></span><span>Mod Setempat</span>';
                 }
             }
         }
 
-        initSharedCloudSettings();
+        window.addEventListener('DOMContentLoaded', initSharedCloudSettings);
     </script>
 
     <!-- ======================================================================= -->
-    <!-- APPLICATION LOGIC                                                       -->
+    <!-- MAIN APPLICATION LOGIC                                                  -->
     <!-- ======================================================================= -->
     <script>
         // =====================================================================
-        // 0. TETAPAN LALAI TERBENAM & AKAUN PENGGUNA (ID & KATA LALUAN)
+        // 1. GLOBAL STATE, USER ACCOUNTS & OFFICIAL USIM COLUMN SCHEMAS
         // =====================================================================
         const DEFAULT_GAS_WEBAPP_URL = "";
-        const DEFAULT_ADMIN_LOCKED = false;
-        const SESSION_USER_KEY = "usim_logged_in_user_v1";
+        const STORAGE_KEY_SUMMARY = 'usim_ringkasan_courses_v1';
+        const STORAGE_KEY_GAS_URL = 'usim_gas_webhook_url_v1';
+        const STORAGE_KEY_ADMIN_LOCK = 'usim_admin_lock_mode_v1';
+        const STORAGE_KEY_USERS = 'usim_user_accounts_v1';
+        const SESSION_USER_KEY = 'usim_active_session_user_v1';
 
-        const DEFAULT_USER_ACCOUNTS = [
-            { userId: "admin", password: "admin123", ptj: "ALL", role: "admin" }
-        ];
-
-        let userAccounts = JSON.parse(JSON.stringify(DEFAULT_USER_ACCOUNTS));
-        let currentUser = null;
-
-        // =====================================================================
-        // 1. GLOBAL STATE & OFFICIAL USIM COLUMN SCHEMAS (23 OR 28 COLUMNS)
-        // =====================================================================
-        let sharedGasWebhookUrl = DEFAULT_GAS_WEBAPP_URL || "";
-        let isAdminLocked = Boolean(DEFAULT_ADMIN_LOCKED);
-        let savedSummaryCourses = [];
+        let sharedGasWebhookUrl = DEFAULT_GAS_WEBAPP_URL;
+        let isAdminLocked = false;
+        let speakerCount = 1;
 
         let primaryWorkbook = null;
         let primaryHeaders = [];
         let primaryRows = [];
-
         let mergedSourceHeaders = [];
         let mergedSourceRows = [];
-
         let columnMapping = {};
         let masterRecords = [];
+        let savedSummaryCourses = [];
         let showAllSummaryPTJ = false;
         let editingSummaryCourseId = null;
-
-        let speakerCount = 1;
         let editingCourseSnapshot = null;
 
-        // Session-only dismissed guides (resets automatically on page refresh)
+        let userAccounts = [
+            { userId: 'admin', password: 'admin123', ptj: 'ALL', role: 'admin' }
+        ];
+        let currentUser = null;
+
         const dismissedTabGuides = new Set();
         let activeGuideStepNum = null;
+
+        try {
+            const localUrl = localStorage.getItem(STORAGE_KEY_GAS_URL);
+            if (localUrl) sharedGasWebhookUrl = localUrl;
+            const rawSaved = localStorage.getItem(STORAGE_KEY_SUMMARY);
+            if (rawSaved) savedSummaryCourses = JSON.parse(rawSaved) || [];
+            isAdminLocked = localStorage.getItem(STORAGE_KEY_ADMIN_LOCK) === 'true';
+            const rawUsers = localStorage.getItem(STORAGE_KEY_USERS);
+            if (rawUsers) {
+                const parsedUsers = JSON.parse(rawUsers);
+                if (Array.isArray(parsedUsers) && parsedUsers.length > 0) userAccounts = parsedUsers;
+            }
+            const rawSessionUser = sessionStorage.getItem(SESSION_USER_KEY);
+            if (rawSessionUser) currentUser = JSON.parse(rawSessionUser);
+        } catch (e) {
+            console.warn('Ralat membaca storan pelayar:', e);
+        }
 
         const TAB_GUIDES_CONFIG = {
             1: {
@@ -2098,38 +2067,6 @@ function doPost(e) {
                 ]
             }
         };
-
-        function showTabGuideIfNeeded(stepNum) {
-            if (dismissedTabGuides.has(stepNum)) return;
-            const cfg = TAB_GUIDES_CONFIG[stepNum];
-            const modal = document.getElementById('tab-guide-modal');
-            const titleEl = document.getElementById('tab-guide-title');
-            const stepsEl = document.getElementById('tab-guide-steps');
-            const cbEl = document.getElementById('tab-guide-dismiss-checkbox');
-            if (!cfg || !modal || !titleEl || !stepsEl) return;
-
-            activeGuideStepNum = stepNum;
-            titleEl.textContent = cfg.title;
-            stepsEl.innerHTML = cfg.steps.map(st => `<li>${st}</li>`).join('');
-            if (cbEl) cbEl.checked = false;
-
-            modal.classList.remove('hidden');
-            modal.classList.add('flex');
-            if (window.lucide) lucide.createIcons();
-        }
-
-        function closeTabGuideModal() {
-            const modal = document.getElementById('tab-guide-modal');
-            const cbEl = document.getElementById('tab-guide-dismiss-checkbox');
-            if (cbEl && cbEl.checked && activeGuideStepNum !== null) {
-                dismissedTabGuides.add(activeGuideStepNum);
-            }
-            if (modal) {
-                modal.classList.add('hidden');
-                modal.classList.remove('flex');
-            }
-        }
-        window.closeTabGuideModal = closeTabGuideModal;
 
         const SPEAKER_1_COLS = [
             { key: 'q1', col: 'F', group: 'Penceramah 1', short: 'P1: Penyampaian', label: 'Penceramah 1 : [Penyampaian oleh tenaga pengajar adalah baik, jelas dan mudah difahami]' },
@@ -2178,6 +2115,304 @@ function doPost(e) {
             speaker2Name: '',
             comments: { positif: [], negatif: [], cadangan: [] }
         };
+
+        // =====================================================================
+        // 2. AUTHENTICATION, USER MANAGEMENT & DEPARTMENT ISOLATION
+        // =====================================================================
+        function isCurrentUserAdmin() {
+            return Boolean(currentUser && (currentUser.role === 'admin' || String(currentUser.ptj).toUpperCase() === 'ALL'));
+        }
+
+        function getCurrentUserLockedPtj() {
+            if (!currentUser || isCurrentUserAdmin()) return '';
+            return String(currentUser.ptj || '').trim();
+        }
+
+        function toggleLoginPasswordVisibility() {
+            const pwdInput = document.getElementById('login-password');
+            if (!pwdInput) return;
+            pwdInput.type = pwdInput.type === 'password' ? 'text' : 'password';
+        }
+        window.toggleLoginPasswordVisibility = toggleLoginPasswordVisibility;
+
+        function applySharedUserAccounts(accounts) {
+            if (!Array.isArray(accounts) || accounts.length === 0) return;
+            userAccounts = accounts;
+            try {
+                localStorage.setItem(STORAGE_KEY_USERS, JSON.stringify(userAccounts));
+            } catch (e) {}
+            renderAdminUsersTable();
+        }
+        window.applySharedUserAccounts = applySharedUserAccounts;
+
+        async function syncUsersFromGoogleSheets() {
+            const url = getGasWebhookUrl();
+            if (!url) return false;
+            try {
+                const sep = url.includes('?') ? '&' : '?';
+                const res = await fetch(`${url}${sep}action=getUsers`);
+                const data = await res.json();
+                if (data && data.status === 'success' && Array.isArray(data.users) && data.users.length > 0) {
+                    applySharedUserAccounts(data.users);
+                    if (typeof window.persistSharedCloudConfig === 'function') {
+                        window.persistSharedCloudConfig({ userAccounts });
+                    }
+                    return true;
+                }
+            } catch (e) {
+                console.warn('Gagal menarik senarai akaun dari Google Sheets:', e);
+            }
+            return false;
+        }
+        window.syncUsersFromGoogleSheets = syncUsersFromGoogleSheets;
+
+        async function syncUsersToGoogleSheets() {
+            const url = getGasWebhookUrl();
+            if (!url) return;
+            try {
+                await fetch(url, {
+                    method: 'POST',
+                    mode: 'no-cors',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: 'syncUsers',
+                        users: userAccounts
+                    })
+                });
+            } catch (e) {
+                console.warn('Gagal menghantar senarai akaun ke Google Sheets:', e);
+            }
+        }
+
+        function renderAdminUsersTable() {
+            const tbody = document.getElementById('admin-users-tbody');
+            const badge = document.getElementById('user-count-badge');
+            if (badge) badge.textContent = `${userAccounts.length} Akaun`;
+            if (!tbody) return;
+
+            tbody.innerHTML = userAccounts.map((u, idx) => {
+                const isAdminRow = u.role === 'admin' || String(u.ptj).toUpperCase() === 'ALL';
+                return `
+                    <tr class="hover:bg-slate-50">
+                        <td class="py-2 px-3 font-bold text-slate-900">${u.userId}</td>
+                        <td class="py-2 px-3 font-mono text-slate-600">${u.password}</td>
+                        <td class="py-2 px-3 font-semibold text-usim-teal">${isAdminRow ? 'SEMUA PTJ (Admin)' : u.ptj}</td>
+                        <td class="py-2 px-3">
+                            <span class="px-2 py-0.5 rounded text-[10px] font-bold ${isAdminRow ? 'bg-usim-goldLight text-usim-dark' : 'bg-slate-100 text-slate-700'}">
+                                ${isAdminRow ? 'Admin' : 'Pengguna PTJ'}
+                            </span>
+                        </td>
+                        <td class="py-2 px-3 text-center">
+                            ${u.userId.toLowerCase() === 'admin' && idx === 0
+                                ? '<span class="text-[10px] text-slate-400">Utama</span>'
+                                : `<button type="button" onclick="deleteUserAccount('${u.userId}')" class="text-red-500 hover:text-red-700 p-1 rounded" title="Padam Akaun">Padam</button>`
+                            }
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
+        async function addOrUpdateUserAccount() {
+            const uid = (document.getElementById('new-user-id')?.value || '').trim();
+            const pwd = (document.getElementById('new-user-pass')?.value || '').trim();
+            const ptj = (document.getElementById('new-user-ptj')?.value || '').trim();
+
+            if (!uid || !pwd || !ptj) {
+                showToast('Sila lengkapkan ID Pengguna, Kata Laluan, dan Jabatan / PTJ.', 'error');
+                return;
+            }
+
+            const role = ptj === 'ALL' ? 'admin' : 'user';
+            const existingIdx = userAccounts.findIndex(u => u.userId.toLowerCase() === uid.toLowerCase());
+            if (existingIdx >= 0) {
+                userAccounts[existingIdx] = { userId: uid, password: pwd, ptj, role };
+            } else {
+                userAccounts.push({ userId: uid, password: pwd, ptj, role });
+            }
+
+            try {
+                localStorage.setItem(STORAGE_KEY_USERS, JSON.stringify(userAccounts));
+            } catch (e) {}
+
+            document.getElementById('new-user-id').value = '';
+            document.getElementById('new-user-pass').value = '';
+            renderAdminUsersTable();
+
+            if (typeof window.persistSharedCloudConfig === 'function') {
+                await window.persistSharedCloudConfig({ userAccounts });
+            }
+            await syncUsersToGoogleSheets();
+            showToast(`Akaun "${uid}" (${ptj === 'ALL' ? 'Admin' : ptj}) berjaya disimpan & disegerakkan.`, 'success');
+        }
+        window.addOrUpdateUserAccount = addOrUpdateUserAccount;
+
+        async function deleteUserAccount(uid) {
+            userAccounts = userAccounts.filter(u => u.userId.toLowerCase() !== String(uid).toLowerCase());
+            try {
+                localStorage.setItem(STORAGE_KEY_USERS, JSON.stringify(userAccounts));
+            } catch (e) {}
+            renderAdminUsersTable();
+            if (typeof window.persistSharedCloudConfig === 'function') {
+                await window.persistSharedCloudConfig({ userAccounts });
+            }
+            await syncUsersToGoogleSheets();
+            showToast(`Akaun "${uid}" telah dipadam.`, 'info');
+        }
+        window.deleteUserAccount = deleteUserAccount;
+
+        function enforceUserDepartmentRestrictions() {
+            const adminBtn = document.getElementById('nav-admin-btn');
+            const userBadge = document.getElementById('active-user-badge');
+            const lockedPtj = getCurrentUserLockedPtj();
+            const isAdmin = isCurrentUserAdmin();
+
+            if (adminBtn) {
+                if (isAdmin) {
+                    adminBtn.classList.remove('hidden');
+                    adminBtn.classList.add('flex');
+                } else {
+                    adminBtn.classList.add('hidden');
+                    adminBtn.classList.remove('flex');
+                }
+            }
+
+            if (userBadge && currentUser) {
+                userBadge.textContent = isAdmin
+                    ? `Admin: ${currentUser.userId}`
+                    : `PTJ: ${lockedPtj} (${currentUser.userId})`;
+            }
+
+            const topOrg = document.getElementById('meta-organizer');
+            const repOrg = document.getElementById('rep-organizer');
+            const ringkasanFilter = document.getElementById('ringkasan-ptj-filter');
+            const dlPtjSelect = document.getElementById('download-ptj-select');
+
+            if (lockedPtj) {
+                reportDetails.organizer = lockedPtj;
+                showAllSummaryPTJ = false;
+
+                [topOrg, repOrg, ringkasanFilter, dlPtjSelect].forEach(sel => {
+                    if (!sel) return;
+                    sel.value = lockedPtj;
+                    sel.disabled = true;
+                    sel.classList.add('bg-slate-100', 'cursor-not-allowed');
+                });
+            } else {
+                [topOrg, repOrg, ringkasanFilter, dlPtjSelect].forEach(sel => {
+                    if (!sel) return;
+                    sel.disabled = false;
+                    sel.classList.remove('bg-slate-100', 'cursor-not-allowed');
+                });
+            }
+            updateProceedButtonState();
+        }
+
+        async function handleUserLogin(event) {
+            if (event) event.preventDefault();
+            const uidVal = (document.getElementById('login-userid')?.value || '').trim();
+            const pwdVal = (document.getElementById('login-password')?.value || '').trim();
+            const errBox = document.getElementById('login-error-box');
+            const submitBtn = document.getElementById('btn-login-submit');
+
+            if (errBox) errBox.classList.add('hidden');
+            if (submitBtn) submitBtn.disabled = true;
+
+            try {
+                if (getGasWebhookUrl()) {
+                    await syncUsersFromGoogleSheets();
+                }
+
+                const matched = userAccounts.find(
+                    u => u.userId.toLowerCase() === uidVal.toLowerCase() && u.password === pwdVal
+                );
+
+                if (!matched) {
+                    if (errBox) {
+                        errBox.textContent = 'ID Pengguna atau Kata Laluan tidak sah. Sila cuba lagi atau hubungi Admin Unit Latihan.';
+                        errBox.classList.remove('hidden');
+                    }
+                    return;
+                }
+
+                currentUser = { ...matched };
+                try {
+                    sessionStorage.setItem(SESSION_USER_KEY, JSON.stringify(currentUser));
+                } catch (e) {}
+
+                const loginScreen = document.getElementById('login-screen');
+                if (loginScreen) loginScreen.classList.add('hidden');
+
+                enforceUserDepartmentRestrictions();
+                await refreshRingkasanFromGoogleSheets(true);
+                renderRingkasanProgram();
+
+                if (!isAdminLocked) {
+                    switchStep(1);
+                } else {
+                    switchStep(5);
+                }
+
+                showToast(
+                    isCurrentUserAdmin()
+                        ? `Selamat datang, Admin (${currentUser.userId})!`
+                        : `Log masuk berjaya bagi Jabatan / PTJ: ${currentUser.ptj}`,
+                    'success'
+                );
+            } finally {
+                if (submitBtn) submitBtn.disabled = false;
+            }
+        }
+        window.handleUserLogin = handleUserLogin;
+
+        function handleUserLogout() {
+            currentUser = null;
+            try {
+                sessionStorage.removeItem(SESSION_USER_KEY);
+            } catch (e) {}
+            resetUploadedFilesAndSession();
+            const loginScreen = document.getElementById('login-screen');
+            if (loginScreen) loginScreen.classList.remove('hidden');
+            const pwdEl = document.getElementById('login-password');
+            if (pwdEl) pwdEl.value = '';
+            showToast('Anda telah log keluar daripada sistem.', 'info');
+        }
+        window.handleUserLogout = handleUserLogout;
+
+        // =====================================================================
+        // 3. TAB GUIDES, SCHEMA HELPERS & UI MODALS
+        // =====================================================================
+        function showTabGuideIfNeeded(stepNum) {
+            if (!currentUser || dismissedTabGuides.has(stepNum)) return;
+            const cfg = TAB_GUIDES_CONFIG[stepNum];
+            const modal = document.getElementById('tab-guide-modal');
+            const titleEl = document.getElementById('tab-guide-title');
+            const stepsEl = document.getElementById('tab-guide-steps');
+            const cbEl = document.getElementById('tab-guide-dismiss-checkbox');
+            if (!cfg || !modal || !titleEl || !stepsEl) return;
+
+            activeGuideStepNum = stepNum;
+            titleEl.textContent = cfg.title;
+            stepsEl.innerHTML = cfg.steps.map(st => `<li>${st}</li>`).join('');
+            if (cbEl) cbEl.checked = false;
+
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+            if (window.lucide) lucide.createIcons();
+        }
+
+        function closeTabGuideModal() {
+            const modal = document.getElementById('tab-guide-modal');
+            const cbEl = document.getElementById('tab-guide-dismiss-checkbox');
+            if (cbEl && cbEl.checked && activeGuideStepNum !== null) {
+                dismissedTabGuides.add(activeGuideStepNum);
+            }
+            if (modal) {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+            }
+        }
+        window.closeTabGuideModal = closeTabGuideModal;
 
         function indexToColLetter(idx) {
             let n = idx + 1;
@@ -2260,6 +2495,7 @@ function doPost(e) {
             }
             if (window.lucide) lucide.createIcons();
         }
+        window.toggleGasModal = toggleGasModal;
 
         function copyGasScript() {
             const codeEl = document.getElementById('gas-code-block');
@@ -2272,286 +2508,46 @@ function doPost(e) {
             document.body.removeChild(ta);
             showToast('Kod Google Apps Script berjaya disalin!', 'success');
         }
+        window.copyGasScript = copyGasScript;
 
         function applySharedGasUrl(url) {
             const cleaned = String(url || '').trim();
+            if (!cleaned) return;
             sharedGasWebhookUrl = cleaned;
+            try {
+                localStorage.setItem(STORAGE_KEY_GAS_URL, cleaned);
+            } catch (e) {}
             const adminInput = document.getElementById('admin-gas-url-input');
             if (adminInput && adminInput.value.trim() !== cleaned) {
                 adminInput.value = cleaned;
             }
         }
+        window.applySharedGasUrl = applySharedGasUrl;
 
         function saveGasWebhookUrl(url) {
             const cleaned = String(url || '').trim();
-            applySharedGasUrl(cleaned);
-            if (typeof window.persistSharedCloudConfig === 'function') {
-                window.persistSharedCloudConfig({ gasWebhookUrl: cleaned });
-            }
+            sharedGasWebhookUrl = cleaned;
+            try {
+                localStorage.setItem(STORAGE_KEY_GAS_URL, cleaned);
+            } catch (e) {}
+            const adminInput = document.getElementById('admin-gas-url-input');
+            if (adminInput && adminInput.value.trim() !== cleaned) adminInput.value = cleaned;
         }
 
         function getGasWebhookUrl() {
             const adminVal = document.getElementById('admin-gas-url-input')?.value.trim();
             if (adminVal) return adminVal;
-            return sharedGasWebhookUrl || '';
-        }
-
-        // =====================================================================
-        // 1B. SISTEM LOG MASUK (ID & KATA LALUAN) + PENAPISAN MENGIKUT JABATAN
-        // =====================================================================
-        function applySharedUserAccounts(accounts) {
-            if (!Array.isArray(accounts) || accounts.length === 0) return;
-            userAccounts = accounts.map(u => ({
-                userId: String(u.userId || '').trim(),
-                password: String(u.password || '').trim(),
-                ptj: String(u.ptj || 'USIM').trim(),
-                role: u.role === 'admin' || String(u.ptj).toUpperCase() === 'ALL' ? 'admin' : 'user'
-            })).filter(u => u.userId && u.password);
-
-            if (!userAccounts.some(u => u.role === 'admin')) {
-                userAccounts.unshift({ userId: 'admin', password: 'admin123', ptj: 'ALL', role: 'admin' });
-            }
-            renderAdminUsersTable();
-        }
-
-        function renderAdminUsersTable() {
-            const tbody = document.getElementById('admin-users-tbody');
-            const countBadge = document.getElementById('user-count-badge');
-            if (countBadge) countBadge.textContent = `${userAccounts.length} Akaun`;
-            if (!tbody) return;
-
-            tbody.innerHTML = userAccounts.map((u, idx) => {
-                const isDefaultAdmin = u.userId.toLowerCase() === 'admin' && u.role === 'admin';
-                return `
-                    <tr class="hover:bg-slate-50">
-                        <td class="py-2 px-3 font-bold text-slate-900">${u.userId}</td>
-                        <td class="py-2 px-3 font-mono text-slate-700">${u.password}</td>
-                        <td class="py-2 px-3 font-semibold text-usim-teal">${u.ptj === 'ALL' ? 'SEMUA PTJ (Admin)' : u.ptj}</td>
-                        <td class="py-2 px-3">
-                            <span class="px-2 py-0.5 rounded text-[10px] font-bold uppercase ${u.role === 'admin' ? 'bg-usim-goldLight text-usim-dark' : 'bg-emerald-50 text-usim-teal'}">
-                                ${u.role === 'admin' ? 'Admin' : 'PTJ User'}
-                            </span>
-                        </td>
-                        <td class="py-2 px-3 text-center">
-                            ${isDefaultAdmin
-                                ? '<span class="text-[10px] text-slate-400">Utama</span>'
-                                : `<button type="button" onclick="deleteUserAccount(${idx})" class="p-1 text-slate-400 hover:text-red-600 rounded" title="Padam Akaun">
-                                    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>
-                                   </button>`
-                            }
-                        </td>
-                    </tr>
-                `;
-            }).join('');
-        }
-
-        async function syncUsersToGoogleSheets() {
-            const url = getGasWebhookUrl();
-            if (!url) return;
+            if (sharedGasWebhookUrl) return sharedGasWebhookUrl;
             try {
-                await fetch(url, {
-                    method: 'POST',
-                    mode: 'no-cors',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        action: 'syncUsers',
-                        users: userAccounts
-                    })
-                });
+                return localStorage.getItem(STORAGE_KEY_GAS_URL) || DEFAULT_GAS_WEBAPP_URL || '';
             } catch (e) {
-                console.warn('Gagal menyegerak senarai akaun ke Google Sheets:', e);
+                return DEFAULT_GAS_WEBAPP_URL || '';
             }
         }
-
-        function addOrUpdateUserAccount() {
-            const idInput = document.getElementById('new-user-id');
-            const passInput = document.getElementById('new-user-pass');
-            const ptjSelect = document.getElementById('new-user-ptj');
-
-            const userId = (idInput?.value || '').trim();
-            const password = (passInput?.value || '').trim();
-            const ptj = (ptjSelect?.value || 'ALL').trim();
-
-            if (!userId || !password) {
-                showToast('Sila masukkan ID Pengguna dan Kata Laluan.', 'error');
-                return;
-            }
-
-            const role = ptj === 'ALL' ? 'admin' : 'user';
-            const existingIdx = userAccounts.findIndex(u => u.userId.toLowerCase() === userId.toLowerCase());
-            if (existingIdx >= 0) {
-                userAccounts[existingIdx] = { userId, password, ptj, role };
-            } else {
-                userAccounts.push({ userId, password, ptj, role });
-            }
-
-            if (idInput) idInput.value = '';
-            if (passInput) passInput.value = '';
-            renderAdminUsersTable();
-
-            if (typeof window.persistSharedCloudConfig === 'function') {
-                window.persistSharedCloudConfig({ userAccounts });
-            }
-            syncUsersToGoogleSheets();
-            showToast(`Akaun "${userId}" (${ptj === 'ALL' ? 'Admin' : ptj}) berjaya disimpan!`, 'success');
-        }
-        window.addOrUpdateUserAccount = addOrUpdateUserAccount;
-
-        function deleteUserAccount(idx) {
-            const target = userAccounts[idx];
-            if (!target) return;
-            userAccounts.splice(idx, 1);
-            renderAdminUsersTable();
-
-            if (typeof window.persistSharedCloudConfig === 'function') {
-                window.persistSharedCloudConfig({ userAccounts });
-            }
-            syncUsersToGoogleSheets();
-            showToast(`Akaun "${target.userId}" telah dipadam.`, 'info');
-        }
-        window.deleteUserAccount = deleteUserAccount;
-
-        function toggleLoginPasswordVisibility() {
-            const pwdInput = document.getElementById('login-password');
-            if (!pwdInput) return;
-            pwdInput.type = pwdInput.type === 'password' ? 'text' : 'password';
-        }
-        window.toggleLoginPasswordVisibility = toggleLoginPasswordVisibility;
-
-        function isCurrentUserAdmin() {
-            return Boolean(currentUser && (currentUser.role === 'admin' || currentUser.ptj === 'ALL'));
-        }
-
-        function enforceUserDepartmentRestrictions() {
-            const adminBtn = document.getElementById('nav-admin-btn');
-            const userBadge = document.getElementById('active-user-badge');
-            const isAdmin = isCurrentUserAdmin();
-
-            if (adminBtn) {
-                adminBtn.classList.toggle('hidden', !isAdmin);
-                adminBtn.classList.toggle('flex', isAdmin);
-            }
-            if (userBadge && currentUser) {
-                userBadge.textContent = isAdmin
-                    ? `${currentUser.userId} (Admin)`
-                    : `${currentUser.userId} • ${currentUser.ptj}`;
-            }
-
-            if (!currentUser) return;
-
-            const userPtj = isAdmin ? '' : currentUser.ptj;
-            if (!isAdmin) {
-                reportDetails.organizer = userPtj;
-                showAllSummaryPTJ = false;
-            }
-
-            // Kunci dropdown PTJ bagi pengguna jabatan supaya hanya jabatan mereka dipilih
-            const lockSelectToPtj = (selectId, includeAllOption = false) => {
-                const sel = document.getElementById(selectId);
-                if (!sel) return;
-                if (isAdmin) {
-                    sel.disabled = false;
-                    sel.classList.remove('bg-slate-100', 'cursor-not-allowed');
-                } else {
-                    sel.value = userPtj;
-                    sel.disabled = true;
-                    sel.classList.add('bg-slate-100', 'cursor-not-allowed');
-                }
-            };
-
-            lockSelectToPtj('meta-organizer');
-            lockSelectToPtj('rep-organizer');
-            lockSelectToPtj('ringkasan-ptj-filter');
-            lockSelectToPtj('download-ptj-select');
-
-            const toggleAllBtn = document.getElementById('btn-toggle-all-ptj');
-            if (toggleAllBtn && !isAdmin) {
-                toggleAllBtn.classList.add('hidden');
-            }
-
-            updateProceedButtonState();
-            renderRingkasanProgram();
-        }
-
-        async function handleUserLogin(event) {
-            if (event) event.preventDefault();
-            const uidVal = (document.getElementById('login-userid')?.value || '').trim();
-            const pwdVal = (document.getElementById('login-password')?.value || '').trim();
-            const errBox = document.getElementById('login-error-box');
-
-            if (errBox) errBox.classList.add('hidden');
-
-            // Jika senarai akaun belum dimuat turun dari Google Sheets (sandaran jika awan lambat), cuba tarik dahulu
-            if (userAccounts.length <= 1 && getGasWebhookUrl()) {
-                try {
-                    const url = getGasWebhookUrl();
-                    const sep = url.includes('?') ? '&' : '?';
-                    const res = await fetch(`${url}${sep}action=getUsers`);
-                    const data = await res.json();
-                    if (data && data.status === 'success' && Array.isArray(data.users) && data.users.length > 0) {
-                        applySharedUserAccounts(data.users);
-                    }
-                } catch (e) {
-                    // Teruskan semakan dengan senarai sedia ada
-                }
-            }
-
-            const matched = userAccounts.find(
-                u => u.userId.toLowerCase() === uidVal.toLowerCase() && u.password === pwdVal
-            );
-
-            if (!matched) {
-                if (errBox) {
-                    errBox.textContent = 'ID Pengguna atau Kata Laluan tidak sah. Sila cuba lagi atau hubungi Admin Unit Latihan.';
-                    errBox.classList.remove('hidden');
-                }
-                return;
-            }
-
-            currentUser = { ...matched };
-            try {
-                sessionStorage.setItem(SESSION_USER_KEY, JSON.stringify(currentUser));
-            } catch (e) {}
-
-            const loginScreen = document.getElementById('login-screen');
-            if (loginScreen) loginScreen.classList.add('hidden');
-
-            enforceUserDepartmentRestrictions();
-            await refreshRingkasanFromGoogleSheets(true);
-            renderRingkasanProgram();
-
-            if (!isAdminLocked) {
-                switchStep(1);
-            } else {
-                switchStep(5);
-            }
-
-            showToast(
-                isCurrentUserAdmin()
-                    ? `Selamat datang, Admin (${currentUser.userId})!`
-                    : `Log masuk berjaya bagi Jabatan / PTJ: ${currentUser.ptj}`,
-                'success'
-            );
-        }
-        window.handleUserLogin = handleUserLogin;
-
-        function handleUserLogout() {
-            currentUser = null;
-            try {
-                sessionStorage.removeItem(SESSION_USER_KEY);
-            } catch (e) {}
-            resetUploadedFilesAndSession();
-            const loginScreen = document.getElementById('login-screen');
-            if (loginScreen) loginScreen.classList.remove('hidden');
-            const pwdInput = document.getElementById('login-password');
-            if (pwdInput) pwdInput.value = '';
-            showToast('Anda telah log keluar daripada sistem.', 'info');
-        }
-        window.handleUserLogout = handleUserLogout;
 
         function toggleAdminModal(show) {
             if (!isCurrentUserAdmin()) {
-                showToast('Hanya Admin dibenarkan membuka Panel Kawalan Admin.', 'error');
+                showToast('Hanya Admin Utama dibenarkan mengakses Panel Kawalan Admin.', 'error');
                 return;
             }
             const modal = document.getElementById('admin-modal');
@@ -2562,8 +2558,8 @@ function doPost(e) {
                 if (adminInput) adminInput.value = currentUrl;
                 const toggleEl = document.getElementById('admin-lock-toggle');
                 if (toggleEl) toggleEl.checked = isAdminLocked;
-                renderAdminUsersTable();
                 updateAdminLockStatusUI();
+                renderAdminUsersTable();
                 modal.classList.remove('hidden');
                 modal.classList.add('flex');
             } else {
@@ -2572,67 +2568,58 @@ function doPost(e) {
             }
             if (window.lucide) lucide.createIcons();
         }
+        window.toggleAdminModal = toggleAdminModal;
 
-        function saveAdminApiUrl() {
+        async function saveAdminApiUrl() {
             const adminInput = document.getElementById('admin-gas-url-input');
             const newUrl = adminInput ? adminInput.value.trim() : '';
             saveGasWebhookUrl(newUrl);
+            if (typeof window.persistSharedCloudConfig === 'function') {
+                await window.persistSharedCloudConfig({ gasWebhookUrl: newUrl });
+            }
             if (newUrl) {
-                refreshRingkasanFromGoogleSheets(true);
+                await syncUsersFromGoogleSheets();
+                await refreshRingkasanFromGoogleSheets(true);
             }
-            showToast(
-                newUrl
-                    ? 'URL Google Sheets API disimpan! Klik "Muat Turun HTML (URL Terbenam)" jika anda mengedarkan fail HTML secara manual ke telefon/PC lain.'
-                    : 'URL Google Sheets API telah dikosongkan.',
-                'success'
-            );
+            showToast(newUrl ? 'URL Google Sheets API berjaya disimpan ke awan & semua peranti.' : 'URL Google Sheets API telah dikosongkan.', 'success');
         }
-
-        function downloadConfiguredHtmlFile() {
-            const adminInput = document.getElementById('admin-gas-url-input');
-            const currentUrl = (adminInput ? adminInput.value.trim() : getGasWebhookUrl()).trim();
-            if (!currentUrl) {
-                showToast('Sila masukkan URL Web App Google Apps Script terlebih dahulu sebelum memuat turun fail.', 'error');
-                if (adminInput) adminInput.focus();
-                return;
-            }
-            saveGasWebhookUrl(currentUrl);
-
-            // Bina salinan kod HTML lengkap halaman ini dengan URL Web App & status kunci tertanam terus
-            let fullHtml = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
-            const escapedUrl = currentUrl.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-            fullHtml = fullHtml.replace(
-                /const DEFAULT_GAS_WEBAPP_URL = ".*?";/,
-                `const DEFAULT_GAS_WEBAPP_URL = "${escapedUrl}";`
-            );
-            fullHtml = fullHtml.replace(
-                /const DEFAULT_ADMIN_LOCKED = (true|false);/,
-                `const DEFAULT_ADMIN_LOCKED = ${Boolean(isAdminLocked)};`
-            );
-            fullHtml = fullHtml.replace(
-                /const DEFAULT_USER_ACCOUNTS = \[[\s\S]*?\];/,
-                `const DEFAULT_USER_ACCOUNTS = ${JSON.stringify(userAccounts, null, 12)};`
-            );
-
-            const blob = new Blob([fullHtml], { type: 'text/html;charset=utf-8' });
-            const urlObj = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = urlObj;
-            a.download = 'Sistem_Penilaian_USIM_Aktif.html';
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            URL.revokeObjectURL(urlObj);
-
-            showToast('Fail "Sistem_Penilaian_USIM_Aktif.html" berjaya dimuat turun! Mana-mana pengguna yang membuka fail ini di telefon atau PC akan terus bersambung ke Google Sheets.', 'success');
-        }
-        window.downloadConfiguredHtmlFile = downloadConfiguredHtmlFile;
+        window.saveAdminApiUrl = saveAdminApiUrl;
 
         function openGasScriptFromAdmin() {
             saveAdminApiUrl();
             toggleAdminModal(false);
             toggleGasModal(true);
         }
+        window.openGasScriptFromAdmin = openGasScriptFromAdmin;
+
+        function downloadConfiguredHtmlFile() {
+            const currentUrl = (document.getElementById('admin-gas-url-input')?.value || getGasWebhookUrl() || '').trim();
+            const rawHtml = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+            const updatedHtml = rawHtml.replace(
+                /const DEFAULT_GAS_WEBAPP_URL = "[^"]*";/,
+                `const DEFAULT_GAS_WEBAPP_URL = ${JSON.stringify(currentUrl)};`
+            );
+            const blob = new Blob([updatedHtml], { type: 'text/html;charset=utf-8' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = 'Sistem_Penilaian_USIM_Aktif.html';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            showToast('Fail HTML dengan URL terbenam berjaya dimuat turun!', 'success');
+        }
+        window.downloadConfiguredHtmlFile = downloadConfiguredHtmlFile;
+
+        function applySharedAdminLock(lockedVal) {
+            isAdminLocked = Boolean(lockedVal);
+            try {
+                localStorage.setItem(STORAGE_KEY_ADMIN_LOCK, String(isAdminLocked));
+            } catch (e) {}
+            const toggleEl = document.getElementById('admin-lock-toggle');
+            if (toggleEl) toggleEl.checked = isAdminLocked;
+            applyAdminLockState();
+        }
+        window.applySharedAdminLock = applySharedAdminLock;
 
         function updateAdminLockStatusUI() {
             const statusText = document.getElementById('admin-lock-status-text');
@@ -2647,12 +2634,8 @@ function doPost(e) {
                     ? 'text-xs font-bold text-red-600'
                     : 'text-xs font-bold text-emerald-700';
             }
-            if (banner) {
-                banner.classList.toggle('hidden', !isAdminLocked);
-            }
-            if (pill) {
-                pill.classList.toggle('hidden', !isAdminLocked);
-            }
+            if (banner) banner.classList.toggle('hidden', !isAdminLocked);
+            if (pill) pill.classList.toggle('hidden', !isAdminLocked);
         }
 
         function applyAdminLockState(skipSwitch = false) {
@@ -2676,10 +2659,9 @@ function doPost(e) {
             protectedContainers.forEach(container => {
                 if (!container) return;
                 container.querySelectorAll('button, input, select, textarea').forEach(el => {
-                    if (el.id === 'meta-organizer') {
-                        const allowSelect = !isAdminLocked && isCurrentUserAdmin();
-                        el.disabled = !allowSelect;
-                        if (allowSelect) el.removeAttribute('disabled');
+                    if (el.id === 'meta-organizer' && !getCurrentUserLockedPtj()) {
+                        el.disabled = false;
+                        el.removeAttribute('disabled');
                         return;
                     }
                     if (isAdminLocked) {
@@ -2693,8 +2675,8 @@ function doPost(e) {
                         delete el.dataset.prevDisabled;
                         if (el.id === 'btn-proceed-mapping') {
                             el.disabled = !canProceedToAIMapping();
-                        } else if (el.id === 'rep-organizer') {
-                            el.disabled = !isCurrentUserAdmin();
+                        } else if (el.id === 'meta-organizer' || el.id === 'rep-organizer') {
+                            el.disabled = Boolean(getCurrentUserLockedPtj());
                         } else {
                             el.disabled = wasDisabled;
                         }
@@ -2724,9 +2706,7 @@ function doPost(e) {
                 });
                 const ptjSelect = document.getElementById('ringkasan-ptj-filter');
                 if (ptjSelect) {
-                    const canSwitchPtj = isCurrentUserAdmin();
-                    ptjSelect.disabled = !canSwitchPtj;
-                    if (canSwitchPtj) ptjSelect.removeAttribute('disabled');
+                    ptjSelect.disabled = Boolean(getCurrentUserLockedPtj());
                 }
                 const toggleAllBtn = document.getElementById('btn-toggle-all-ptj');
                 if (toggleAllBtn) {
@@ -2735,37 +2715,32 @@ function doPost(e) {
                 }
             }
 
-            if (isAdminLocked && !skipSwitch) {
+            if (isAdminLocked && !skipSwitch && currentUser) {
                 switchStep(5);
             }
         }
 
-        function applySharedAdminLock(locked) {
-            const nextState = Boolean(locked);
-            if (isAdminLocked === nextState) return;
-            isAdminLocked = nextState;
-            const toggleEl = document.getElementById('admin-lock-toggle');
-            if (toggleEl) toggleEl.checked = isAdminLocked;
-            applyAdminLockState();
-        }
-
-        function setAdminLockMode(locked) {
+        async function setAdminLockMode(locked) {
             isAdminLocked = Boolean(locked);
-            if (typeof window.persistSharedCloudConfig === 'function') {
-                window.persistSharedCloudConfig({ isAdminLocked: isAdminLocked });
-            }
+            try {
+                localStorage.setItem(STORAGE_KEY_ADMIN_LOCK, String(isAdminLocked));
+            } catch (e) {}
             applyAdminLockState();
+            if (typeof window.persistSharedCloudConfig === 'function') {
+                await window.persistSharedCloudConfig({ isAdminLocked });
+            }
             showToast(
                 isAdminLocked
-                    ? 'Mod Kunci Admin diaktifkan untuk semua peranti. Semua tindakan kecuali Ringkasan Program telah dinyahaktifkan.'
-                    : 'Mod Kunci Admin dinyahaktifkan. Semua tindakan sistem dibuka semula.',
+                    ? 'Mod Kunci Admin diaktifkan untuk semua pengguna.'
+                    : 'Mod Kunci Admin dinyahaktifkan.',
                 isAdminLocked ? 'info' : 'success'
             );
         }
+        window.setAdminLockMode = setAdminLockMode;
 
         function canProceedToAIMapping() {
             const progName = (document.getElementById('meta-program-name')?.value || '').trim();
-            const organizer = (document.getElementById('meta-organizer')?.value || '').trim();
+            const organizer = (getCurrentUserLockedPtj() || document.getElementById('meta-organizer')?.value || '').trim();
             return mergedSourceRows.length > 0 && progName.length > 0 && organizer.length > 0;
         }
 
@@ -2793,12 +2768,6 @@ function doPost(e) {
                     : 'flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold text-slate-700 hover:text-slate-900 transition';
             }
             if (spk2Input) spk2Input.classList.toggle('hidden', !isTwo);
-
-            const masterTitle = document.getElementById('master-page-title');
-            if (masterTitle) masterTitle.textContent = 'Paparan Ringkas Maklumat Kehadiran, Markah dan Ulasan Program';
-
-            const masterHeading = document.getElementById('master-table-heading');
-            if (masterHeading) masterHeading.textContent = 'Maklumat Kehadiran dan Markah';
 
             const kpiGrid = document.getElementById('kpi-cards-grid');
             const kpiSpk2 = document.getElementById('kpi-card-speaker2');
@@ -2834,10 +2803,12 @@ function doPost(e) {
                 renderRingkasanProgram();
             }
         }
+        window.setSpeakerCount = setSpeakerCount;
 
         function toggleSecondSpeaker() {
             setSpeakerCount(speakerCount === 2 ? 1 : 2, true);
         }
+        window.toggleSecondSpeaker = toggleSecondSpeaker;
 
         function switchStep(stepNum) {
             if (isAdminLocked && stepNum !== 5) {
@@ -2863,14 +2834,13 @@ function doPost(e) {
             showTabGuideIfNeeded(stepNum);
         }
         window.switchStep = switchStep;
-        window.toggleAdminModal = toggleAdminModal;
-        window.toggleGasModal = toggleGasModal;
 
         function syncMetadataFromTopBar() {
+            const lockedPtj = getCurrentUserLockedPtj();
             reportDetails.programName = document.getElementById('meta-program-name')?.value || '';
             reportDetails.speaker1Name = document.getElementById('meta-speaker-name')?.value || '';
             reportDetails.speaker2Name = document.getElementById('meta-speaker2-name')?.value || '';
-            reportDetails.organizer = document.getElementById('meta-organizer')?.value || '';
+            reportDetails.organizer = lockedPtj || (document.getElementById('meta-organizer')?.value || '');
 
             const repProg = document.getElementById('rep-program-name');
             const repOrg = document.getElementById('rep-organizer');
@@ -2884,12 +2854,14 @@ function doPost(e) {
             renderAnalisisProgram();
             renderRingkasanProgram();
         }
+        window.syncMetadataFromTopBar = syncMetadataFromTopBar;
 
         function syncReportToState() {
+            const lockedPtj = getCurrentUserLockedPtj();
             reportDetails.programName = document.getElementById('rep-program-name')?.value || '';
             reportDetails.venue = document.getElementById('rep-venue')?.value || '';
             reportDetails.programDate = document.getElementById('rep-program-date')?.value || '';
-            reportDetails.organizer = document.getElementById('rep-organizer')?.value || '';
+            reportDetails.organizer = lockedPtj || (document.getElementById('rep-organizer')?.value || '');
             reportDetails.status = document.getElementById('rep-status')?.value || 'Terbuka';
             reportDetails.type = document.getElementById('rep-type')?.value || 'Bukan Penjanaan';
             reportDetails.mode = document.getElementById('rep-mode')?.value || 'Hibrid';
@@ -2904,6 +2876,7 @@ function doPost(e) {
             updateProceedButtonState();
             renderRingkasanProgram();
         }
+        window.syncReportToState = syncReportToState;
 
         function syncReportCommentsToState() {
             const splitLines = id => (document.getElementById(id)?.value || '')
@@ -2914,9 +2887,10 @@ function doPost(e) {
             reportDetails.comments.negatif = splitLines('rep-comment-negatif');
             reportDetails.comments.cadangan = splitLines('rep-comment-cadangan');
         }
+        window.syncReportCommentsToState = syncReportCommentsToState;
 
         // =====================================================================
-        // 2. FILE UPLOAD & PARSING
+        // 4. FILE UPLOAD & PARSING
         // =====================================================================
         function parseWorkbookFile(file, callback) {
             const reader = new FileReader();
@@ -2953,6 +2927,7 @@ function doPost(e) {
                 onPrimarySheetChange();
             });
         }
+        window.handlePrimaryFileSelect = handlePrimaryFileSelect;
 
         function onPrimarySheetChange() {
             if (!primaryWorkbook) return;
@@ -2973,11 +2948,12 @@ function doPost(e) {
             renderRawPreview();
 
             if (!canProceedToAIMapping() && rows.length > 0) {
-                showToast(`Fail dimuatkan (${rows.length} rekod). Sila isi Nama Kursus / Bengkel dan pilih Anjuran / PTJ di atas untuk mengaktifkan butang jana laporan.`, 'info');
+                showToast(`Fail dimuatkan (${rows.length} rekod). Sila isi Nama Kursus / Bengkel dan pastikan Anjuran / PTJ dipilih.`, 'info');
             } else {
                 showToast(`Fail utama dimuatkan (${rows.length} rekod).`, 'success');
             }
         }
+        window.onPrimarySheetChange = onPrimarySheetChange;
 
         function renderRawPreview() {
             const card = document.getElementById('raw-preview-card');
@@ -2996,7 +2972,7 @@ function doPost(e) {
         }
 
         // =====================================================================
-        // 3. AI COLUMN MAPPING & MASTER RECORD GENERATION
+        // 5. AI COLUMN MAPPING & MASTER RECORD GENERATION
         // =====================================================================
         function proceedToAIMapping() {
             if (!mergedSourceRows.length) {
@@ -3004,7 +2980,7 @@ function doPost(e) {
                 return;
             }
             const progName = (document.getElementById('meta-program-name')?.value || '').trim();
-            const organizer = (document.getElementById('meta-organizer')?.value || '').trim();
+            const organizer = (getCurrentUserLockedPtj() || document.getElementById('meta-organizer')?.value || '').trim();
             if (!progName) {
                 showToast('Sila isi ruang Nama Kursus / Bengkel terlebih dahulu.', 'error');
                 document.getElementById('meta-program-name')?.focus();
@@ -3015,8 +2991,10 @@ function doPost(e) {
                 document.getElementById('meta-organizer')?.focus();
                 return;
             }
+            reportDetails.organizer = organizer;
             runGeminiColumnMapping(true);
         }
+        window.proceedToAIMapping = proceedToAIMapping;
 
         function runGeminiColumnMapping(autoGenerate = true) {
             const lowerHeaders = mergedSourceHeaders.map(h => h.toLowerCase());
@@ -3191,12 +3169,11 @@ function doPost(e) {
             renderRingkasanProgram();
             switchStep(3);
 
-            // Auto-send to Google Sheets if Web App URL is configured in Admin
             sendToGoogleSheetsWebhook(true);
         }
 
         // =====================================================================
-        // 4. MASTER TABLE RENDERING & KPI CALCULATIONS
+        // 6. MASTER TABLE RENDERING & KPI CALCULATIONS
         // =====================================================================
         function computeColumnAverages() {
             const schema = getActiveSchema();
@@ -3365,6 +3342,7 @@ function doPost(e) {
                 </tr>
             `;
         }
+        window.renderMasterTable = renderMasterTable;
 
         function editMasterCell(rowIdx, key, newVal) {
             if (!masterRecords[rowIdx]) return;
@@ -3379,6 +3357,7 @@ function doPost(e) {
             renderAnalisisProgram();
             renderRingkasanProgram();
         }
+        window.editMasterCell = editMasterCell;
 
         function addEmptyMasterRow() {
             const schema = getActiveSchema();
@@ -3402,6 +3381,7 @@ function doPost(e) {
             renderAnalisisProgram();
             renderRingkasanProgram();
         }
+        window.addEmptyMasterRow = addEmptyMasterRow;
 
         function deleteMasterRow(rowIdx) {
             masterRecords.splice(rowIdx, 1);
@@ -3411,9 +3391,10 @@ function doPost(e) {
             renderAnalisisProgram();
             renderRingkasanProgram();
         }
+        window.deleteMasterRow = deleteMasterRow;
 
         // =====================================================================
-        // 5. AI COMMENT SENTIMENT & CATEGORIZATION
+        // 7. AI COMMENT SENTIMENT & CATEGORIZATION
         // =====================================================================
         function analyzeCommentsWithAI(silent = false) {
             const rawComments = masterRecords
@@ -3464,7 +3445,7 @@ function doPost(e) {
         }
 
         // =====================================================================
-        // 6. HELAIAN 2: ANALISIS PROGRAM RENDERING & EDITING
+        // 8. HELAIAN 2: ANALISIS PROGRAM RENDERING & EDITING
         // =====================================================================
         function updateEditingCourseBannerUI() {
             const banner = document.getElementById('editing-course-banner');
@@ -3495,6 +3476,12 @@ function doPost(e) {
             const target = savedSummaryCourses.find(item => item.id === id);
             if (!target) return;
 
+            const lockedPtj = getCurrentUserLockedPtj();
+            if (lockedPtj && String(target.organizer || '').toLowerCase() !== lockedPtj.toLowerCase()) {
+                showToast('Anda hanya dibenarkan menyunting program milik jabatan anda.', 'error');
+                return;
+            }
+
             masterRecords = [];
             const recBadge = document.getElementById('badge-record-count');
             if (recBadge) recBadge.textContent = '0';
@@ -3503,7 +3490,7 @@ function doPost(e) {
             editingCourseSnapshot = JSON.parse(JSON.stringify(target));
 
             reportDetails.programName = target.courseName || '';
-            reportDetails.organizer = target.organizer || '';
+            reportDetails.organizer = lockedPtj || target.organizer || '';
             reportDetails.venue = target.venue || 'Dewan Kuliah Utama / Dalam Talian (Zoom)';
             reportDetails.programDate = target.programDate || new Date().toISOString().split('T')[0];
             reportDetails.status = target.status || 'Terbuka';
@@ -3543,6 +3530,7 @@ function doPost(e) {
             switchStep(4);
             showToast(`Memuatkan "${target.courseName}" untuk disunting di Butiran Program.`, 'info');
         }
+        window.handleEditCourseClick = handleEditCourseClick;
 
         function cancelEditSummaryCourse() {
             editingSummaryCourseId = null;
@@ -3552,9 +3540,13 @@ function doPost(e) {
             switchStep(5);
             showToast('Suntingan dibatalkan.', 'info');
         }
+        window.cancelEditSummaryCourse = cancelEditSummaryCourse;
 
         function renderAnalisisProgram() {
             const summary = computeDomainSummary();
+            const lockedPtj = getCurrentUserLockedPtj();
+            if (lockedPtj) reportDetails.organizer = lockedPtj;
+
             const repOrgEl = document.getElementById('rep-organizer');
             if (repOrgEl && repOrgEl.value !== (reportDetails.organizer || '')) {
                 repOrgEl.value = reportDetails.organizer || '';
@@ -3653,15 +3645,19 @@ function doPost(e) {
                 `;
             }
         }
+        window.renderAnalisisProgram = renderAnalisisProgram;
 
         // =====================================================================
-        // 7. HELAIAN 3: RINGKASAN PROGRAM & GOOGLE SHEETS SYNC
+        // 9. HELAIAN 3: RINGKASAN PROGRAM & GOOGLE SHEETS SYNC
         // =====================================================================
         function persistSummaryCourses() {
-            // Senarai kursus disegerakkan terus dengan Google Sheets secara masa nyata
+            try {
+                localStorage.setItem(STORAGE_KEY_SUMMARY, JSON.stringify(savedSummaryCourses));
+            } catch (e) {}
         }
 
         function resetUploadedFilesAndSession() {
+            const lockedPtj = getCurrentUserLockedPtj();
             primaryWorkbook = null;
             primaryHeaders = [];
             primaryRows = [];
@@ -3671,8 +3667,6 @@ function doPost(e) {
             masterRecords = [];
             editingSummaryCourseId = null;
             editingCourseSnapshot = null;
-
-            const lockedPtj = (!isCurrentUserAdmin() && currentUser?.ptj) ? currentUser.ptj : '';
 
             const clearInput = id => { const el = document.getElementById(id); if (el) el.value = ''; };
             clearInput('primary-file-input');
@@ -3686,10 +3680,15 @@ function doPost(e) {
             clearInput('rep-comment-cadangan');
             clearInput('master-search');
 
-            const metaOrgEl = document.getElementById('meta-organizer');
-            const repOrgEl = document.getElementById('rep-organizer');
-            if (metaOrgEl) metaOrgEl.value = lockedPtj;
-            if (repOrgEl) repOrgEl.value = lockedPtj;
+            if (!lockedPtj) {
+                clearInput('meta-organizer');
+                clearInput('rep-organizer');
+            } else {
+                const topOrg = document.getElementById('meta-organizer');
+                const repOrg = document.getElementById('rep-organizer');
+                if (topOrg) topOrg.value = lockedPtj;
+                if (repOrg) repOrg.value = lockedPtj;
+            }
 
             document.getElementById('primary-file-info')?.classList.add('hidden');
             document.getElementById('raw-preview-card')?.classList.add('hidden');
@@ -3700,7 +3699,7 @@ function doPost(e) {
             reportDetails.programName = '';
             reportDetails.speaker1Name = '';
             reportDetails.speaker2Name = '';
-            reportDetails.organizer = lockedPtj;
+            reportDetails.organizer = lockedPtj || '';
             reportDetails.preparedBy = '';
             reportDetails.reportDate = new Date().toISOString().split('T')[0];
             reportDetails.comments = { positif: [], negatif: [], cadangan: [] };
@@ -3730,11 +3729,12 @@ function doPost(e) {
             const isEditingExisting = Boolean(editingSummaryCourseId && editingCourseSnapshot);
             const origCourseName = isEditingExisting ? editingCourseSnapshot.courseName : '';
             const origOrganizer = isEditingExisting ? editingCourseSnapshot.organizer : '';
+            const lockedPtj = getCurrentUserLockedPtj();
 
             const entry = {
                 id: isEditingExisting ? editingSummaryCourseId : ('prog_' + Date.now()),
                 courseName: reportDetails.programName || 'Program Latihan USIM',
-                organizer: reportDetails.organizer || 'USIM',
+                organizer: lockedPtj || reportDetails.organizer || 'USIM',
                 participants: masterRecords.length > 0 ? masterRecords.length : (Number(document.getElementById('rep-invited-count')?.value) || editingCourseSnapshot?.participants || 0),
                 stafCount: masterRecords.length > 0 ? summary.stafCount : (editingCourseSnapshot?.stafCount ?? 0),
                 nonStafCount: masterRecords.length > 0 ? (masterRecords.length - summary.stafCount) : (editingCourseSnapshot?.nonStafCount ?? 0),
@@ -3781,7 +3781,7 @@ function doPost(e) {
                                 minSpeaker: entry.minSpeaker,
                                 minContent: entry.minContent,
                                 minOrg: entry.minOrg,
-                                meta: reportDetails,
+                                meta: { ...reportDetails, organizer: entry.organizer },
                                 comments: reportDetails.comments
                             })
                         });
@@ -3798,13 +3798,10 @@ function doPost(e) {
             renderRingkasanProgram();
             showToast(`Program "${entry.courseName}" berjaya dikemas kini ke Ringkasan Program!`, 'success');
         }
+        window.saveCurrentProgramToSummary = saveCurrentProgramToSummary;
 
         function toggleShowAllSummaryPTJ() {
-            if (!isCurrentUserAdmin()) {
-                showAllSummaryPTJ = false;
-                renderRingkasanProgram();
-                return;
-            }
+            if (getCurrentUserLockedPtj()) return;
             showAllSummaryPTJ = !showAllSummaryPTJ;
             const filterEl = document.getElementById('ringkasan-ptj-filter');
             if (filterEl && showAllSummaryPTJ) {
@@ -3814,11 +3811,11 @@ function doPost(e) {
             }
             renderRingkasanProgram();
         }
+        window.toggleShowAllSummaryPTJ = toggleShowAllSummaryPTJ;
 
         function onRingkasanPtjFilterChange(selectedPtj) {
-            if (!isCurrentUserAdmin() && currentUser?.ptj) {
-                selectedPtj = currentUser.ptj;
-            }
+            const lockedPtj = getCurrentUserLockedPtj();
+            if (lockedPtj) return;
             const cleaned = String(selectedPtj || '').trim();
             reportDetails.organizer = cleaned;
             showAllSummaryPTJ = cleaned === '';
@@ -3830,6 +3827,7 @@ function doPost(e) {
 
             renderRingkasanProgram();
         }
+        window.onRingkasanPtjFilterChange = onRingkasanPtjFilterChange;
 
         function deleteSavedCourse(id) {
             if (isAdminLocked) {
@@ -3838,6 +3836,12 @@ function doPost(e) {
             }
             const target = savedSummaryCourses.find(item => item.id === id);
             if (!target) return;
+
+            const lockedPtj = getCurrentUserLockedPtj();
+            if (lockedPtj && String(target.organizer || '').toLowerCase() !== lockedPtj.toLowerCase()) {
+                showToast('Anda hanya dibenarkan memadam program milik jabatan anda.', 'error');
+                return;
+            }
 
             showConfirmModal(
                 'Padam Rekod Program',
@@ -3870,6 +3874,7 @@ function doPost(e) {
                 }
             );
         }
+        window.deleteSavedCourse = deleteSavedCourse;
 
         async function refreshRingkasanFromGoogleSheets(silent = false) {
             const url = getGasWebhookUrl();
@@ -3893,16 +3898,15 @@ function doPost(e) {
                 if (!silent) showToast('Gagal membaca dari Google Sheets: ' + err.message, 'error');
             }
         }
+        window.refreshRingkasanFromGoogleSheets = refreshRingkasanFromGoogleSheets;
 
         function renderRingkasanProgram() {
             const tbody = document.getElementById('ringkasan-tbody');
             const tfoot = document.getElementById('ringkasan-tfoot');
             if (!tbody || !tfoot) return;
 
-            const isAdmin = isCurrentUserAdmin();
-            const activePtj = (!isAdmin && currentUser?.ptj)
-                ? currentUser.ptj
-                : (reportDetails.organizer || '').trim();
+            const lockedPtj = getCurrentUserLockedPtj();
+            const activePtj = lockedPtj || (reportDetails.organizer || '').trim();
             const combined = [];
 
             if (masterRecords.length > 0) {
@@ -3921,15 +3925,17 @@ function doPost(e) {
 
             savedSummaryCourses.forEach(c => combined.push({ ...c, isActive: false }));
 
-            const visibleList = (!isAdmin || (activePtj && !showAllSummaryPTJ))
-                ? combined.filter(c => c.isActive || String(c.organizer || '').toLowerCase() === activePtj.toLowerCase())
-                : combined;
+            const visibleList = lockedPtj
+                ? combined.filter(c => String(c.organizer || '').trim().toLowerCase() === lockedPtj.toLowerCase())
+                : ((activePtj && !showAllSummaryPTJ)
+                    ? combined.filter(c => c.isActive || String(c.organizer || '').toLowerCase() === activePtj.toLowerCase())
+                    : combined);
 
             const badgeEl = document.getElementById('ringkasan-ptj-badge');
             const toggleBtn = document.getElementById('btn-toggle-all-ptj');
             const filterSelect = document.getElementById('ringkasan-ptj-filter');
             const printSubtitle = document.getElementById('ringkasan-print-ptj-subtitle');
-            const isFiltered = Boolean(!isAdmin || (activePtj && !showAllSummaryPTJ));
+            const isFiltered = Boolean(lockedPtj || (activePtj && !showAllSummaryPTJ));
 
             if (filterSelect) filterSelect.value = isFiltered ? activePtj : '';
             if (printSubtitle) {
@@ -3943,7 +3949,9 @@ function doPost(e) {
                     : `Paparan: Semua PTJ / Jabatan (${visibleList.length} program)`;
             }
             if (toggleBtn) {
-                if (activePtj && isAdmin) {
+                if (lockedPtj) {
+                    toggleBtn.classList.add('hidden');
+                } else if (activePtj) {
                     toggleBtn.classList.remove('hidden');
                     toggleBtn.textContent = showAllSummaryPTJ
                         ? `Tapis PTJ Semasa (${activePtj})`
@@ -4022,20 +4030,20 @@ function doPost(e) {
             }
             if (window.lucide) lucide.createIcons();
         }
+        window.renderRingkasanProgram = renderRingkasanProgram;
 
         // =====================================================================
-        // 7B. PTJ AI ANALYSIS & FILTERED EXCEL DOWNLOAD FROM GOOGLE SHEETS
+        // 10. PTJ AI ANALYSIS & FILTERED EXCEL DOWNLOAD FROM GOOGLE SHEETS
         // =====================================================================
         function getAllAvailableSummaryCourses() {
-            const isAdmin = isCurrentUserAdmin();
-            const restrictedPtj = (!isAdmin && currentUser?.ptj) ? currentUser.ptj.toLowerCase() : '';
+            const lockedPtj = getCurrentUserLockedPtj();
             const combined = [];
             if (masterRecords.length > 0) {
                 const s = computeDomainSummary();
                 combined.push({
                     id: 'active_current',
                     courseName: reportDetails.programName || 'Program Semasa (Aktif)',
-                    organizer: (!isAdmin && currentUser?.ptj) ? currentUser.ptj : ((reportDetails.organizer || '').trim() || 'USIM'),
+                    organizer: lockedPtj || (reportDetails.organizer || '').trim() || 'USIM',
                     participants: masterRecords.length,
                     minSpeaker: Number(s.speakerMin.toFixed(2)),
                     minContent: Number(s.contentMin.toFixed(2)),
@@ -4046,12 +4054,10 @@ function doPost(e) {
                     comments: JSON.parse(JSON.stringify(reportDetails.comments))
                 });
             }
-            savedSummaryCourses.forEach(c => {
-                if (!restrictedPtj || String(c.organizer || '').trim().toLowerCase() === restrictedPtj) {
-                    combined.push(c);
-                }
-            });
-            return combined;
+            savedSummaryCourses.forEach(c => combined.push(c));
+            return lockedPtj
+                ? combined.filter(c => String(c.organizer || '').trim().toLowerCase() === lockedPtj.toLowerCase())
+                : combined;
         }
 
         function generatePtjAiInsights(ptj, courses) {
@@ -4059,15 +4065,7 @@ function doPost(e) {
             if (!courses || courses.length === 0) {
                 return {
                     headline: `Tiada rekod program ditemui bagi ${labelPtj} di dalam Google Sheets.`,
-                    statsText: 'Jumlah Program: 0 | Jumlah Peserta: 0',
-                    strengths: 'Tiada data untuk dianalisis bagi pilihan PTJ ini.',
-                    recommendations: 'Sila pastikan rekod program bagi PTJ ini telah dimuat naik atau dihantar ke Google Sheets.',
-                    overallMin: 0,
-                    overallPct: 0,
-                    totalParticipants: 0,
-                    avgSpeaker: 0,
-                    avgContent: 0,
-                    avgOrg: 0
+                    statsText: 'Jumlah Program: 0 | Jumlah Peserta: 0'
                 };
             }
 
@@ -4078,48 +4076,13 @@ function doPost(e) {
             const overallMin = (avgSpeaker + avgContent + avgOrg) / 3;
             const overallPct = (overallMin / 4) * 100;
 
-            const ranked = [...courses].map(c => {
-                const m = ((Number(c.minSpeaker) || 0) + (Number(c.minContent) || 0) + (Number(c.minOrg) || 0)) / 3;
-                return { ...c, meanScore: m };
-            }).sort((a, b) => b.meanScore - a.meanScore);
-
-            const bestCourse = ranked[0];
-            const lowestCourse = ranked[ranked.length - 1];
-
-            const domainMap = [
-                { name: 'Penilaian Penceramah', val: avgSpeaker },
-                { name: 'Pengisian Program', val: avgContent },
-                { name: 'Penganjuran Program', val: avgOrg }
-            ].sort((a, b) => b.val - a.val);
-
             const ratingBand = overallPct >= 90
                 ? 'Cemerlang (Sangat Memuaskan)'
                 : (overallPct >= 80 ? 'Baik (Memuaskan)' : 'Sederhana (Perlu Penambahbaikan)');
 
-            const posComments = [];
-            const cadComments = [];
-            courses.forEach(c => {
-                if (Array.isArray(c.comments?.positif)) posComments.push(...c.comments.positif);
-                if (Array.isArray(c.comments?.cadangan)) cadComments.push(...c.comments.cadangan);
-            });
-
-            const headline = `Analisis AI bagi ${labelPtj}: Sebanyak ${courses.length} program telah dianalisis melibatkan seramai ${totalParticipants} orang peserta dengan tahap pencapaian keseluruhan ${ratingBand} (${overallMin.toFixed(2)} / 4.00 atau ${overallPct.toFixed(1)}%).`;
-            const strengths = `Domain tertinggi ialah ${domainMap[0].name} (Min ${domainMap[0].val.toFixed(2)}). Program berprestasi tertinggi ialah "${bestCourse.courseName}" (Min ${bestCourse.meanScore.toFixed(2)}).${posComments.length ? ' Maklum balas positif utama: "' + posComments[0] + '".' : ''}`;
-            const recommendations = courses.length > 1
-                ? `Tumpuan penambahbaikan boleh diberikan pada domain ${domainMap[2].name} (Min ${domainMap[2].val.toFixed(2)}) khususnya bagi program "${lowestCourse.courseName}".${cadComments.length ? ' Cadangan peserta: "' + cadComments[0] + '".' : ''}`
-                : `Kekalkan momentum kualiti penyampaian pada domain ${domainMap[2].name} (Min ${domainMap[2].val.toFixed(2)}).${cadComments.length ? ' Cadangan peserta: "' + cadComments[0] + '".' : ''}`;
-
             return {
-                headline,
-                statsText: `Jumlah Program: ${courses.length} | Jumlah Peserta: ${totalParticipants} orang | Purata Skor: ${overallMin.toFixed(2)} (${overallPct.toFixed(1)}%)`,
-                strengths,
-                recommendations,
-                overallMin,
-                overallPct,
-                totalParticipants,
-                avgSpeaker,
-                avgContent,
-                avgOrg
+                headline: `Analisis AI bagi ${labelPtj}: Sebanyak ${courses.length} program telah dianalisis melibatkan seramai ${totalParticipants} orang peserta dengan tahap pencapaian keseluruhan ${ratingBand} (${overallMin.toFixed(2)} / 4.00 atau ${overallPct.toFixed(1)}%).`,
+                statsText: `Jumlah Program: ${courses.length} | Jumlah Peserta: ${totalParticipants} orang | Purata Skor: ${overallMin.toFixed(2)} (${overallPct.toFixed(1)}%)`
             };
         }
 
@@ -4129,13 +4092,11 @@ function doPost(e) {
             const statusEl = document.getElementById('ptj-ai-source-status');
             if (!modal) return;
 
-            const isAdmin = isCurrentUserAdmin();
-            const currentFilter = !isAdmin && currentUser?.ptj
-                ? currentUser.ptj
-                : (document.getElementById('ringkasan-ptj-filter')?.value || reportDetails.organizer || '').trim();
+            const lockedPtj = getCurrentUserLockedPtj();
+            const currentFilter = lockedPtj || (document.getElementById('ringkasan-ptj-filter')?.value || reportDetails.organizer || '').trim();
             if (selectEl) {
                 selectEl.value = currentFilter || 'ALL';
-                selectEl.disabled = !isAdmin;
+                selectEl.disabled = Boolean(lockedPtj);
             }
 
             modal.classList.remove('hidden');
@@ -4148,6 +4109,7 @@ function doPost(e) {
 
             previewPtjAiAnalysis();
         }
+        window.openPtjDownloadModal = openPtjDownloadModal;
 
         function closePtjDownloadModal() {
             const modal = document.getElementById('ptj-download-modal');
@@ -4155,9 +4117,11 @@ function doPost(e) {
             modal.classList.add('hidden');
             modal.classList.remove('flex');
         }
+        window.closePtjDownloadModal = closePtjDownloadModal;
 
         function previewPtjAiAnalysis() {
-            const selectedPtj = document.getElementById('download-ptj-select')?.value || 'ALL';
+            const lockedPtj = getCurrentUserLockedPtj();
+            const selectedPtj = lockedPtj || (document.getElementById('download-ptj-select')?.value || 'ALL');
             const allCourses = getAllAvailableSummaryCourses();
             const filtered = selectedPtj === 'ALL'
                 ? allCourses
@@ -4194,6 +4158,7 @@ function doPost(e) {
                 btnExec.classList.toggle('cursor-not-allowed', filtered.length === 0);
             }
         }
+        window.previewPtjAiAnalysis = previewPtjAiAnalysis;
 
         function sanitizeExcelTabName(name, usedSet) {
             let clean = String(name || 'Helaian')
@@ -4212,7 +4177,8 @@ function doPost(e) {
         }
 
         async function executePtjAiDownload() {
-            const selectedPtj = document.getElementById('download-ptj-select')?.value || 'ALL';
+            const lockedPtj = getCurrentUserLockedPtj();
+            const selectedPtj = lockedPtj || (document.getElementById('download-ptj-select')?.value || 'ALL');
             const statusEl = document.getElementById('ptj-ai-source-status');
             const gasUrl = getGasWebhookUrl();
 
@@ -4277,9 +4243,10 @@ function doPost(e) {
                 showToast('Gagal memuat turun helaian PTJ dari Google Sheets: ' + err.message, 'error');
             }
         }
+        window.executePtjAiDownload = executePtjAiDownload;
 
         // =====================================================================
-        // 8. AUTO GOOGLE SHEETS WEBHOOK SUBMISSION
+        // 11. AUTO GOOGLE SHEETS WEBHOOK SUBMISSION
         // =====================================================================
         async function sendToGoogleSheetsWebhook(silentNoUrl = false) {
             const url = getGasWebhookUrl();
@@ -4288,6 +4255,9 @@ function doPost(e) {
                 return;
             }
             if (!masterRecords.length) return;
+
+            const lockedPtj = getCurrentUserLockedPtj();
+            if (lockedPtj) reportDetails.organizer = lockedPtj;
 
             const schema = getActiveSchema();
             const headers = schema.map(f => f.label);
@@ -4313,22 +4283,12 @@ function doPost(e) {
         }
 
         // =====================================================================
-        // 9. INITIALIZATION ON DOM READY
+        // 12. INITIALIZATION ON DOM READY
         // =====================================================================
         document.addEventListener('DOMContentLoaded', () => {
             const savedUrl = getGasWebhookUrl();
             const adminUrlEl = document.getElementById('admin-gas-url-input');
             if (adminUrlEl) adminUrlEl.value = savedUrl;
-
-            // Pulihkan sesi log masuk jika pengguna telah log masuk dalam tab semasa
-            try {
-                const rawSessionUser = sessionStorage.getItem(SESSION_USER_KEY);
-                if (rawSessionUser) {
-                    currentUser = JSON.parse(rawSessionUser);
-                }
-            } catch (e) {
-                currentUser = null;
-            }
 
             const setupDropzone = (zoneId, handler) => {
                 const zone = document.getElementById(zoneId);
@@ -4353,20 +4313,23 @@ function doPost(e) {
 
             setupDropzone('primary-dropzone', handlePrimaryFileSelect);
 
-            renderAdminUsersTable();
-            resetUploadedFilesAndSession();
-            renderRingkasanProgram();
+            if (savedUrl) {
+                syncUsersFromGoogleSheets();
+            }
 
             if (currentUser) {
-                document.getElementById('login-screen')?.classList.add('hidden');
+                const loginScreen = document.getElementById('login-screen');
+                if (loginScreen) loginScreen.classList.add('hidden');
                 enforceUserDepartmentRestrictions();
+                resetUploadedFilesAndSession();
+                renderRingkasanProgram();
                 if (!isAdminLocked) {
                     switchStep(1);
                 }
                 applyAdminLockState();
                 refreshRingkasanFromGoogleSheets(true);
             } else {
-                document.getElementById('login-screen')?.classList.remove('hidden');
+                resetUploadedFilesAndSession();
             }
 
             if (window.lucide) lucide.createIcons();
