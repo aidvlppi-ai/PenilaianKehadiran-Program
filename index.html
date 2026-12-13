@@ -1894,14 +1894,16 @@ function doPost(e) {
                     if (data.gasWebhookUrl !== previousUrl && typeof refreshRingkasanFromGoogleSheets === 'function') {
                         refreshRingkasanFromGoogleSheets(true);
                     }
+                    // Tarik senarai akaun terkini dari Google Sheets sebagai sumber utama & kemas kini Firebase
                     if (typeof syncUsersFromGoogleSheets === 'function') {
-                        syncUsersFromGoogleSheets();
+                        syncUsersFromGoogleSheets(true);
                     }
                 }
                 if (typeof data.isAdminLocked === 'boolean' && typeof applySharedAdminLock === 'function') {
                     applySharedAdminLock(data.isAdminLocked);
                 }
-                if (Array.isArray(data.userAccounts) && data.userAccounts.length > 0 && typeof applySharedUserAccounts === 'function') {
+                // Hanya guna akaun dari Firebase jika belum disegerakkan terus dari Google Sheets
+                if (!window._usersSyncedFromSheets && Array.isArray(data.userAccounts) && data.userAccounts.length > 0 && typeof applySharedUserAccounts === 'function') {
                     applySharedUserAccounts(data.userAccounts);
                 }
             };
@@ -1961,7 +1963,7 @@ function doPost(e) {
                     loginStatus.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-500"></span><span>Awan Aktif &amp; Sedia</span>';
                 }
                 if (hint) {
-                    hint.textContent = 'Sambungan awan berjaya. Sebarang perubahan URL Web App atau akaun pengguna akan disegerakkan ke semua peranti secara automatik.';
+                    hint.textContent = 'Sambungan awan berjaya. Sebarang perubahan URL Web App atau akaun pengguna di Google Sheets akan disegerakkan ke Firebase & semua peranti secara automatik.';
                 }
             } catch (err) {
                 console.warn('Cloud init fallback to local:', err);
@@ -2137,7 +2139,13 @@ function doPost(e) {
 
         function applySharedUserAccounts(accounts) {
             if (!Array.isArray(accounts) || accounts.length === 0) return;
-            userAccounts = accounts;
+            userAccounts = accounts.map(u => ({
+                userId: String(u.userId || '').trim(),
+                password: String(u.password || '').trim(),
+                ptj: String(u.ptj || '').trim() || 'USIM',
+                role: String(u.role || '').trim() || (String(u.ptj || '').toUpperCase() === 'ALL' ? 'admin' : 'user')
+            })).filter(u => u.userId && u.password);
+
             try {
                 localStorage.setItem(STORAGE_KEY_USERS, JSON.stringify(userAccounts));
             } catch (e) {}
@@ -2145,17 +2153,20 @@ function doPost(e) {
         }
         window.applySharedUserAccounts = applySharedUserAccounts;
 
-        async function syncUsersFromGoogleSheets() {
+        async function syncUsersFromGoogleSheets(pushToFirebase = true) {
             const url = getGasWebhookUrl();
             if (!url) return false;
             try {
                 const sep = url.includes('?') ? '&' : '?';
-                const res = await fetch(`${url}${sep}action=getUsers`);
+                // Tambah parameter cache-buster (_t) supaya pelayar tidak guna respons lama
+                const fetchUrl = `${url}${sep}action=getUsers&_t=${Date.now()}`;
+                const res = await fetch(fetchUrl);
                 const data = await res.json();
                 if (data && data.status === 'success' && Array.isArray(data.users) && data.users.length > 0) {
+                    window._usersSyncedFromSheets = true;
                     applySharedUserAccounts(data.users);
-                    if (typeof window.persistSharedCloudConfig === 'function') {
-                        window.persistSharedCloudConfig({ userAccounts });
+                    if (pushToFirebase && typeof window.persistSharedCloudConfig === 'function') {
+                        await window.persistSharedCloudConfig({ userAccounts });
                     }
                     return true;
                 }
@@ -2314,54 +2325,68 @@ function doPost(e) {
             const pwdVal = (document.getElementById('login-password')?.value || '').trim();
             const errBox = document.getElementById('login-error-box');
             const submitBtn = document.getElementById('btn-login-submit');
+            const originalBtnHtml = submitBtn ? submitBtn.innerHTML : '';
 
             if (errBox) errBox.classList.add('hidden');
-            if (submitBtn) submitBtn.disabled = true;
 
-            try {
-                if (getGasWebhookUrl()) {
-                    await syncUsersFromGoogleSheets();
+            // Sentiasa tarik senarai akaun terkini dari Google Sheets & kemas kini Firebase sebelum pengesahan
+            // supaya kata laluan lama yang ditukar di Google Sheets tidak lagi diterima dan user baharu terus aktif
+            if (getGasWebhookUrl()) {
+                if (submitBtn) {
+                    submitBtn.disabled = true;
+                    submitBtn.innerHTML = '<span>Menyegerak akaun...</span>';
                 }
-
-                const matched = userAccounts.find(
-                    u => u.userId.toLowerCase() === uidVal.toLowerCase() && u.password === pwdVal
-                );
-
-                if (!matched) {
-                    if (errBox) {
-                        errBox.textContent = 'ID Pengguna atau Kata Laluan tidak sah. Sila cuba lagi atau hubungi Admin Unit Latihan.';
-                        errBox.classList.remove('hidden');
-                    }
-                    return;
-                }
-
-                currentUser = { ...matched };
                 try {
-                    sessionStorage.setItem(SESSION_USER_KEY, JSON.stringify(currentUser));
-                } catch (e) {}
-
-                const loginScreen = document.getElementById('login-screen');
-                if (loginScreen) loginScreen.classList.add('hidden');
-
-                enforceUserDepartmentRestrictions();
-                await refreshRingkasanFromGoogleSheets(true);
-                renderRingkasanProgram();
-
-                if (!isAdminLocked) {
-                    switchStep(1);
-                } else {
-                    switchStep(5);
+                    await Promise.race([
+                        syncUsersFromGoogleSheets(true),
+                        new Promise(resolve => setTimeout(resolve, 3500))
+                    ]);
+                } finally {
+                    if (submitBtn) {
+                        submitBtn.disabled = false;
+                        submitBtn.innerHTML = originalBtnHtml;
+                    }
                 }
-
-                showToast(
-                    isCurrentUserAdmin()
-                        ? `Selamat datang, Admin (${currentUser.userId})!`
-                        : `Log masuk berjaya bagi Jabatan / PTJ: ${currentUser.ptj}`,
-                    'success'
-                );
-            } finally {
-                if (submitBtn) submitBtn.disabled = false;
             }
+
+            const matched = userAccounts.find(
+                u => u.userId.toLowerCase() === uidVal.toLowerCase() && u.password === pwdVal
+            );
+
+            if (!matched) {
+                if (errBox) {
+                    errBox.textContent = 'ID Pengguna atau Kata Laluan tidak sah. Pastikan akaun anda telah didaftarkan dalam helaian Akaun Pengguna.';
+                    errBox.classList.remove('hidden');
+                }
+                return;
+            }
+
+            currentUser = { ...matched };
+            try {
+                sessionStorage.setItem(SESSION_USER_KEY, JSON.stringify(currentUser));
+            } catch (e) {}
+
+            const loginScreen = document.getElementById('login-screen');
+            if (loginScreen) loginScreen.classList.add('hidden');
+
+            enforceUserDepartmentRestrictions();
+            renderRingkasanProgram();
+
+            if (!isAdminLocked) {
+                switchStep(1);
+            } else {
+                switchStep(5);
+            }
+
+            // Tarik data Google Sheets di latar belakang tanpa menyekat paparan utama
+            refreshRingkasanFromGoogleSheets(true);
+
+            showToast(
+                isCurrentUserAdmin()
+                    ? `Selamat datang, Admin (${currentUser.userId})!`
+                    : `Log masuk berjaya bagi Jabatan / PTJ: ${currentUser.ptj}`,
+                'success'
+            );
         }
         window.handleUserLogin = handleUserLogin;
 
