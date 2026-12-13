@@ -93,6 +93,58 @@
 </head>
 <body class="bg-slate-50 text-slate-800 font-sans antialiased min-h-screen flex flex-col">
 
+    <!-- Login Gate Overlay (Wajib Log Masuk Sebelum Mengakses Sistem) -->
+    <div id="login-screen" class="fixed inset-0 bg-gradient-to-br from-usim-dark via-usim-teal to-slate-900 z-50 flex items-center justify-center p-4 no-print">
+        <div class="bg-white rounded-3xl shadow-2xl max-w-md w-full p-7 sm:p-8 border-t-4 border-usim-gold space-y-6">
+            <div class="text-center space-y-2">
+                <div class="w-14 h-14 rounded-2xl bg-usim-light text-usim-teal flex items-center justify-center mx-auto border border-usim-teal/20 shadow-sm">
+                    <i data-lucide="lock" class="w-7 h-7 text-usim-teal"></i>
+                </div>
+                <span class="inline-block text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-usim-goldLight text-usim-dark border border-usim-gold/40">
+                    Universiti Sains Islam Malaysia (USIM)
+                </span>
+                <h2 class="text-xl font-extrabold text-slate-900">Log Masuk Sistem Penilaian</h2>
+                <p class="text-xs text-slate-500 leading-relaxed">
+                    Masukkan <strong>ID Pengguna</strong> dan <strong>Kata Laluan</strong> Jabatan / PTJ anda untuk merekod dan menyemak data program.
+                </p>
+            </div>
+
+            <form id="login-form" onsubmit="handleUserLogin(event)" class="space-y-4">
+                <div>
+                    <label for="login-userid" class="block text-xs font-bold text-slate-700 uppercase mb-1.5">ID Pengguna / PTJ</label>
+                    <div class="relative">
+                        <input type="text" id="login-userid" required autocomplete="username" placeholder="Contoh: fkp atau admin" class="w-full rounded-xl border border-slate-300 bg-slate-50 focus:bg-white px-4 py-2.5 text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-usim-teal">
+                    </div>
+                </div>
+
+                <div>
+                    <label for="login-password" class="block text-xs font-bold text-slate-700 uppercase mb-1.5">Kata Laluan</label>
+                    <div class="relative">
+                        <input type="password" id="login-password" required autocomplete="current-password" placeholder="Masukkan kata laluan" class="w-full rounded-xl border border-slate-300 bg-slate-50 focus:bg-white px-4 py-2.5 pr-10 text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-usim-teal">
+                        <button type="button" onclick="toggleLoginPasswordVisibility()" class="absolute inset-y-0 right-3 flex items-center text-slate-400 hover:text-slate-700" title="Papar/Sembunyi Kata Laluan">
+                            <i data-lucide="eye" class="w-4 h-4"></i>
+                        </button>
+                    </div>
+                </div>
+
+                <div id="login-error-box" class="hidden p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-700"></div>
+
+                <button type="submit" id="btn-login-submit" class="w-full py-3 px-4 rounded-xl bg-usim-teal hover:bg-usim-dark text-white font-bold text-sm shadow-md transition flex items-center justify-center gap-2">
+                    <i data-lucide="log-in" class="w-4 h-4 text-usim-gold"></i>
+                    <span>Log Masuk ke Sistem</span>
+                </button>
+            </form>
+
+            <div class="pt-3 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-400">
+                <span id="login-cloud-status" class="flex items-center gap-1.5 font-medium text-emerald-700">
+                    <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                    <span>Menyambung Pangkalan Data...</span>
+                </span>
+                <span>Unit Latihan USIM</span>
+            </div>
+        </div>
+    </div>
+
     <!-- Toast Notification Container -->
     <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none"></div>
 
@@ -186,6 +238,27 @@ function escapeSheetRef(name) {
 function doGet(e) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var action = (e &amp;&amp; e.parameter &amp;&amp; e.parameter.action) || "";
+
+  if (action === "getUsers") {
+    var sheetUsersGet = ss.getSheetByName("Akaun Pengguna");
+    var userList = [];
+    if (sheetUsersGet &amp;&amp; sheetUsersGet.getLastRow() &gt;= 2) {
+      var uVals = sheetUsersGet.getRange(2, 1, sheetUsersGet.getLastRow() - 1, 4).getDisplayValues();
+      uVals.forEach(function(r) {
+        var uid = String(r[0] || "").trim();
+        var pwd = String(r[1] || "").trim();
+        var ptj = String(r[2] || "").trim();
+        var role = String(r[3] || "user").trim();
+        if (uid &amp;&amp; pwd) {
+          userList.push({ userId: uid, password: pwd, ptj: ptj, role: role });
+        }
+      });
+    }
+    return ContentService.createTextOutput(JSON.stringify({
+      status: "success",
+      users: userList
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
 
   if (action === "exportPtjSheets") {
     var targetPtj = String((e &amp;&amp; e.parameter &amp;&amp; e.parameter.ptj) || "ALL").trim();
@@ -352,6 +425,19 @@ function doGet(e) {
 function doPost(e) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var payload = JSON.parse(e.postData.contents);
+
+  if (payload.action === "syncUsers") {
+    var sheetUsers = ss.getSheetByName("Akaun Pengguna") || ss.insertSheet("Akaun Pengguna");
+    sheetUsers.clear();
+    sheetUsers.getRange("A1:D1").setValues([["ID PENGGUNA", "KATA LALUAN", "ANJURAN / PTJ", "PERANAN"]]).setFontWeight("bold").setBackground("#00594C").setFontColor("#FFFFFF");
+    var uRows = (payload.users || []).map(function(u) {
+      return [u.userId, u.password, u.ptj, u.role || "user"];
+    });
+    if (uRows.length &gt; 0) {
+      sheetUsers.getRange(2, 1, uRows.length, 4).setValues(uRows);
+    }
+    return ContentService.createTextOutput(JSON.stringify({ status: "users_synced" })).setMimeType(ContentService.MimeType.JSON);
+  }
 
   if (payload.action === "updateAdminPassword") {
     var sheetAdminUpd = ss.getSheetByName("Tetapan Admin") || ss.insertSheet("Tetapan Admin");
@@ -691,7 +777,7 @@ function doPost(e) {
             </div>
 
             <!-- 4-Tab Integrated Navigation -->
-            <nav class="flex flex-wrap bg-usim-dark/65 p-1 rounded-xl self-start xl:self-auto gap-1">
+            <nav class="flex flex-wrap bg-usim-dark/65 p-1 rounded-xl self-start xl:self-auto gap-1 items-center">
                 <button onclick="switchStep(1)" id="nav-step-1" class="step-nav-btn flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-semibold bg-white text-usim-teal shadow-sm transition">
                     <i data-lucide="upload-cloud" class="w-3.5 h-3.5"></i>
                     <span>Kemasukan Data</span>
@@ -710,11 +796,20 @@ function doPost(e) {
                     <span>Ringkasan Program</span>
                     <span id="badge-summary-count" class="ml-0.5 px-1.5 py-0.5 text-[10px] rounded-full bg-white/20 text-white font-extrabold">0</span>
                 </button>
-                <button onclick="toggleAdminModal(true)" id="nav-admin-btn" class="flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-bold bg-usim-gold text-usim-dark hover:bg-amber-400 shadow-sm transition">
+                <button onclick="toggleAdminModal(true)" id="nav-admin-btn" class="hidden items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-bold bg-usim-gold text-usim-dark hover:bg-amber-400 shadow-sm transition">
                     <i data-lucide="shield-check" class="w-3.5 h-3.5"></i>
                     <span>Admin</span>
                     <span id="admin-lock-pill" class="hidden px-1.5 py-0.5 text-[9px] rounded bg-red-600 text-white uppercase">Kunci</span>
                 </button>
+                <div class="flex items-center gap-1.5 pl-1.5 ml-1 border-l border-white/20">
+                    <span id="active-user-badge" class="px-2.5 py-1 rounded-lg bg-white/10 text-emerald-100 text-[11px] font-bold">
+                        Belum Log Masuk
+                    </span>
+                    <button type="button" onclick="handleUserLogout()" class="px-2.5 py-1.5 rounded-lg bg-red-600/90 hover:bg-red-600 text-white text-xs font-bold transition flex items-center gap-1" title="Log Keluar">
+                        <i data-lucide="log-out" class="w-3.5 h-3.5"></i>
+                        <span class="hidden sm:inline">Keluar</span>
+                    </button>
+                </div>
             </nav>
         </div>
     </header>
@@ -783,6 +878,89 @@ function doPost(e) {
                             Simpan Tetapan
                         </button>
                     </div>
+                </div>
+            </div>
+
+            <!-- 3. Pengurusan Akaun Pengguna (ID & Kata Laluan Mengikut Jabatan / PTJ) -->
+            <div class="p-4 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-3">
+                <div class="flex items-center justify-between">
+                    <div>
+                        <h4 class="text-sm font-bold text-slate-900">Pengurusan Akaun Pengguna Jabatan / PTJ</h4>
+                        <p class="text-xs text-slate-600 mt-0.5">Cipta ID &amp; Kata Laluan untuk setiap jabatan. Pengguna hanya dapat melihat dan mengurus data milik PTJ mereka sahaja.</p>
+                    </div>
+                    <span id="user-count-badge" class="px-2.5 py-0.5 rounded-full bg-usim-teal text-white text-[11px] font-bold">1 Akaun</span>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-1">
+                    <input type="text" id="new-user-id" placeholder="ID Pengguna (cth: fkp)" class="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-usim-teal">
+                    <input type="text" id="new-user-pass" placeholder="Kata Laluan" class="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-usim-teal">
+                    <select id="new-user-ptj" class="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-usim-teal">
+                        <option value="ALL">SEMUA PTJ (Admin Utama)</option>
+                        <option value="FEM">FEM</option>
+                        <option value="FKAB">FKAB</option>
+                        <option value="FKP">FKP</option>
+                        <option value="FPBU">FPBU</option>
+                        <option value="FPQS">FPQS</option>
+                        <option value="FPG">FPG</option>
+                        <option value="FPSK">FPSK</option>
+                        <option value="FST">FST</option>
+                        <option value="FSU">FSU</option>
+                        <option value="IFFAH">IFFAH</option>
+                        <option value="ISI">ISI</option>
+                        <option value="J.Bendahari">J.Bendahari</option>
+                        <option value="J.Canselori">J.Canselori</option>
+                        <option value="J.Keselamatan">J.Keselamatan</option>
+                        <option value="JPPF">JPPF</option>
+                        <option value="J.Pendaftar">J.Pendaftar</option>
+                        <option value="J.Perpustakaan">J.Perpustakaan</option>
+                        <option value="JUU">JUU</option>
+                        <option value="KPI">KPI</option>
+                        <option value="P.Audit Dalam">P.Audit Dalam</option>
+                        <option value="P.Integriti">P.Integriti</option>
+                        <option value="PHEP">PHEP</option>
+                        <option value="P.Islam">P.Islam</option>
+                        <option value="CQA">CQA</option>
+                        <option value="PUSKEB">PUSKEB</option>
+                        <option value="CETL">CETL</option>
+                        <option value="USIM PACE">USIM PACE</option>
+                        <option value="PUSAKA">PUSAKA</option>
+                        <option value="PKU">PKU</option>
+                        <option value="PKUU">PKUU</option>
+                        <option value="Stracomm">Stracomm</option>
+                        <option value="PLMJI">PLMJI</option>
+                        <option value="I-ROSH">I-ROSH</option>
+                        <option value="PPKI">PPKI</option>
+                        <option value="SDEC">SDEC</option>
+                        <option value="P.Penerbit">P.Penerbit</option>
+                        <option value="PPT">PPT</option>
+                        <option value="PPA">PPA</option>
+                        <option value="PPPI">PPPI</option>
+                        <option value="UMMI">UMMI</option>
+                        <option value="PRUPEL">PRUPEL</option>
+                        <option value="P.Sukan">P.Sukan</option>
+                        <option value="P.Tamhidi">P.Tamhidi</option>
+                        <option value="PWZ">PWZ</option>
+                        <option value="USIM Alamiyyah">USIM Alamiyyah</option>
+                    </select>
+                    <button type="button" onclick="addOrUpdateUserAccount()" class="px-3 py-2 rounded-xl bg-usim-teal hover:bg-usim-dark text-white text-xs font-bold shadow-sm transition flex items-center justify-center gap-1">
+                        <i data-lucide="user-plus" class="w-3.5 h-3.5"></i>
+                        <span>Tambah / Kemas Kini</span>
+                    </button>
+                </div>
+
+                <div class="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+                    <table class="w-full text-left border-collapse text-xs">
+                        <thead class="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                            <tr>
+                                <th class="py-2 px-3">ID Pengguna</th>
+                                <th class="py-2 px-3">Kata Laluan</th>
+                                <th class="py-2 px-3">Jabatan / PTJ</th>
+                                <th class="py-2 px-3">Peranan</th>
+                                <th class="py-2 px-3 text-center">Padam</th>
+                            </tr>
+                        </thead>
+                        <tbody id="admin-users-tbody" class="divide-y divide-slate-100"></tbody>
+                    </table>
                 </div>
             </div>
         </div>
@@ -1700,6 +1878,7 @@ function doPost(e) {
 
         async function initSharedCloudSettings() {
             const badge = document.getElementById('cloud-sync-badge');
+            const loginStatus = document.getElementById('login-cloud-status');
             const hint = document.getElementById('cloud-sync-hint');
             const hasEnvConfig = typeof __firebase_config !== 'undefined' && __firebase_config;
             const firebaseConfig = hasEnvConfig ? JSON.parse(__firebase_config) : USER_FIREBASE_CONFIG;
@@ -1719,13 +1898,15 @@ function doPost(e) {
                 if (typeof data.isAdminLocked === 'boolean' && typeof applySharedAdminLock === 'function') {
                     applySharedAdminLock(data.isAdminLocked);
                 }
+                if (Array.isArray(data.userAccounts) && data.userAccounts.length > 0 && typeof applySharedUserAccounts === 'function') {
+                    applySharedUserAccounts(data.userAccounts);
+                }
             };
 
             try {
                 const app = initializeApp(firebaseConfig);
                 const auth = getAuth(app);
 
-                // Cuba log masuk secara tanpa nama (Anonymous) terlebih dahulu
                 try {
                     if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
                         await signInWithCustomToken(auth, __initial_auth_token);
@@ -1751,6 +1932,9 @@ function doPost(e) {
                         badge.textContent = `Awan Aktif (${sourceLabel})`;
                         badge.className = 'px-2 py-0.5 rounded bg-emerald-100 text-usim-teal text-[10px] font-bold';
                     }
+                    if (loginStatus) {
+                        loginStatus.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-500"></span><span>Awan Aktif (${sourceLabel})</span>`;
+                    }
                 };
 
                 window.persistSharedCloudConfig = async function(updates) {
@@ -1775,9 +1959,11 @@ function doPost(e) {
                         try {
                             const currentUrl = typeof getGasWebhookUrl === 'function' ? getGasWebhookUrl() : '';
                             const currentLock = typeof isAdminLocked !== 'undefined' ? Boolean(isAdminLocked) : false;
+                            const currentUsers = typeof userAccounts !== 'undefined' ? userAccounts : [];
                             await set(rtdbConfigRef, {
                                 gasWebhookUrl: updates.gasWebhookUrl !== undefined ? updates.gasWebhookUrl : currentUrl,
                                 isAdminLocked: updates.isAdminLocked !== undefined ? updates.isAdminLocked : currentLock,
+                                userAccounts: updates.userAccounts !== undefined ? updates.userAccounts : currentUsers,
                                 updatedAt: payload.updatedAt
                             });
                             savedAnywhere = true;
@@ -1793,7 +1979,6 @@ function doPost(e) {
                     }
                 };
 
-                // 1. Dengar perubahan dari Firestore
                 onSnapshot(configDocRef, (snapshot) => {
                     markCloudOnline('Firestore');
                     if (snapshot.exists()) {
@@ -1807,7 +1992,6 @@ function doPost(e) {
                     }
                 });
 
-                // 2. Dengar perubahan dari Realtime Database (sandaran pantas untuk GitHub Pages)
                 if (rtdbConfigRef) {
                     onValue(rtdbConfigRef, (snapshot) => {
                         markCloudOnline('Awan Aktif');
@@ -1824,6 +2008,9 @@ function doPost(e) {
                     badge.textContent = `Mod Fail (${err.code || 'Luar Talian'})`;
                     badge.className = 'px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold';
                 }
+                if (loginStatus) {
+                    loginStatus.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-500"></span><span>Mod Luar Talian</span>`;
+                }
                 if (hint) {
                     hint.innerHTML = `Sambungan awan gagal (<code>${err.message}</code>). Pastikan <strong>Anonymous Auth</strong> dan <strong>Firestore / Realtime Database Rules</strong> diaktifkan di Firebase Console.`;
                 }
@@ -1838,17 +2025,25 @@ function doPost(e) {
     <!-- ======================================================================= -->
     <script>
         // =====================================================================
-        // 0. TETAPAN LALAI TERBENAM (KEKAL MERENTASI SEMUA PERANTI / TELEFON)
-        // Admin boleh tampal URL Web App Google Apps Script di bawah ATAU guna
-        // butang "Muat Turun HTML (URL Terbenam)" di dalam Panel Kawalan Admin.
+        // 0. TETAPAN LALAI TERBENAM & AKAUN PENGGUNA (ID & KATA LALUAN)
         // =====================================================================
         const DEFAULT_GAS_WEBAPP_URL = "";
         const DEFAULT_ADMIN_LOCKED = false;
+        const SESSION_USER_KEY = "usim_logged_in_user_v1";
+
+        const DEFAULT_USER_ACCOUNTS = [
+            { userId: "admin", password: "admin123", ptj: "ALL", role: "admin" }
+        ];
+
+        let userAccounts = JSON.parse(JSON.stringify(DEFAULT_USER_ACCOUNTS));
+        let currentUser = null;
 
         // =====================================================================
         // 1. GLOBAL STATE & OFFICIAL USIM COLUMN SCHEMAS (23 OR 28 COLUMNS)
         // =====================================================================
-        let speakerCount = 1; // 1 (23 cols A-W) or 2 (28 cols A-AB)
+        let sharedGasWebhookUrl = DEFAULT_GAS_WEBAPP_URL || "";
+        let isAdminLocked = Boolean(DEFAULT_ADMIN_LOCKED);
+        let savedSummaryCourses = [];
 
         let primaryWorkbook = null;
         let primaryHeaders = [];
@@ -1859,11 +2054,10 @@ function doPost(e) {
 
         let columnMapping = {};
         let masterRecords = [];
-        let sharedGasWebhookUrl = DEFAULT_GAS_WEBAPP_URL;
-        let savedSummaryCourses = [];
         let showAllSummaryPTJ = false;
-        let isAdminLocked = DEFAULT_ADMIN_LOCKED;
         let editingSummaryCourseId = null;
+
+        let speakerCount = 1;
         let editingCourseSnapshot = null;
 
         // Session-only dismissed guides (resets automatically on page refresh)
@@ -2102,7 +2296,264 @@ function doPost(e) {
             return sharedGasWebhookUrl || '';
         }
 
+        // =====================================================================
+        // 1B. SISTEM LOG MASUK (ID & KATA LALUAN) + PENAPISAN MENGIKUT JABATAN
+        // =====================================================================
+        function applySharedUserAccounts(accounts) {
+            if (!Array.isArray(accounts) || accounts.length === 0) return;
+            userAccounts = accounts.map(u => ({
+                userId: String(u.userId || '').trim(),
+                password: String(u.password || '').trim(),
+                ptj: String(u.ptj || 'USIM').trim(),
+                role: u.role === 'admin' || String(u.ptj).toUpperCase() === 'ALL' ? 'admin' : 'user'
+            })).filter(u => u.userId && u.password);
+
+            if (!userAccounts.some(u => u.role === 'admin')) {
+                userAccounts.unshift({ userId: 'admin', password: 'admin123', ptj: 'ALL', role: 'admin' });
+            }
+            renderAdminUsersTable();
+        }
+
+        function renderAdminUsersTable() {
+            const tbody = document.getElementById('admin-users-tbody');
+            const countBadge = document.getElementById('user-count-badge');
+            if (countBadge) countBadge.textContent = `${userAccounts.length} Akaun`;
+            if (!tbody) return;
+
+            tbody.innerHTML = userAccounts.map((u, idx) => {
+                const isDefaultAdmin = u.userId.toLowerCase() === 'admin' && u.role === 'admin';
+                return `
+                    <tr class="hover:bg-slate-50">
+                        <td class="py-2 px-3 font-bold text-slate-900">${u.userId}</td>
+                        <td class="py-2 px-3 font-mono text-slate-700">${u.password}</td>
+                        <td class="py-2 px-3 font-semibold text-usim-teal">${u.ptj === 'ALL' ? 'SEMUA PTJ (Admin)' : u.ptj}</td>
+                        <td class="py-2 px-3">
+                            <span class="px-2 py-0.5 rounded text-[10px] font-bold uppercase ${u.role === 'admin' ? 'bg-usim-goldLight text-usim-dark' : 'bg-emerald-50 text-usim-teal'}">
+                                ${u.role === 'admin' ? 'Admin' : 'PTJ User'}
+                            </span>
+                        </td>
+                        <td class="py-2 px-3 text-center">
+                            ${isDefaultAdmin
+                                ? '<span class="text-[10px] text-slate-400">Utama</span>'
+                                : `<button type="button" onclick="deleteUserAccount(${idx})" class="p-1 text-slate-400 hover:text-red-600 rounded" title="Padam Akaun">
+                                    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>
+                                   </button>`
+                            }
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
+        async function syncUsersToGoogleSheets() {
+            const url = getGasWebhookUrl();
+            if (!url) return;
+            try {
+                await fetch(url, {
+                    method: 'POST',
+                    mode: 'no-cors',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: 'syncUsers',
+                        users: userAccounts
+                    })
+                });
+            } catch (e) {
+                console.warn('Gagal menyegerak senarai akaun ke Google Sheets:', e);
+            }
+        }
+
+        function addOrUpdateUserAccount() {
+            const idInput = document.getElementById('new-user-id');
+            const passInput = document.getElementById('new-user-pass');
+            const ptjSelect = document.getElementById('new-user-ptj');
+
+            const userId = (idInput?.value || '').trim();
+            const password = (passInput?.value || '').trim();
+            const ptj = (ptjSelect?.value || 'ALL').trim();
+
+            if (!userId || !password) {
+                showToast('Sila masukkan ID Pengguna dan Kata Laluan.', 'error');
+                return;
+            }
+
+            const role = ptj === 'ALL' ? 'admin' : 'user';
+            const existingIdx = userAccounts.findIndex(u => u.userId.toLowerCase() === userId.toLowerCase());
+            if (existingIdx >= 0) {
+                userAccounts[existingIdx] = { userId, password, ptj, role };
+            } else {
+                userAccounts.push({ userId, password, ptj, role });
+            }
+
+            if (idInput) idInput.value = '';
+            if (passInput) passInput.value = '';
+            renderAdminUsersTable();
+
+            if (typeof window.persistSharedCloudConfig === 'function') {
+                window.persistSharedCloudConfig({ userAccounts });
+            }
+            syncUsersToGoogleSheets();
+            showToast(`Akaun "${userId}" (${ptj === 'ALL' ? 'Admin' : ptj}) berjaya disimpan!`, 'success');
+        }
+        window.addOrUpdateUserAccount = addOrUpdateUserAccount;
+
+        function deleteUserAccount(idx) {
+            const target = userAccounts[idx];
+            if (!target) return;
+            userAccounts.splice(idx, 1);
+            renderAdminUsersTable();
+
+            if (typeof window.persistSharedCloudConfig === 'function') {
+                window.persistSharedCloudConfig({ userAccounts });
+            }
+            syncUsersToGoogleSheets();
+            showToast(`Akaun "${target.userId}" telah dipadam.`, 'info');
+        }
+        window.deleteUserAccount = deleteUserAccount;
+
+        function toggleLoginPasswordVisibility() {
+            const pwdInput = document.getElementById('login-password');
+            if (!pwdInput) return;
+            pwdInput.type = pwdInput.type === 'password' ? 'text' : 'password';
+        }
+        window.toggleLoginPasswordVisibility = toggleLoginPasswordVisibility;
+
+        function isCurrentUserAdmin() {
+            return Boolean(currentUser && (currentUser.role === 'admin' || currentUser.ptj === 'ALL'));
+        }
+
+        function enforceUserDepartmentRestrictions() {
+            const adminBtn = document.getElementById('nav-admin-btn');
+            const userBadge = document.getElementById('active-user-badge');
+            const isAdmin = isCurrentUserAdmin();
+
+            if (adminBtn) {
+                adminBtn.classList.toggle('hidden', !isAdmin);
+                adminBtn.classList.toggle('flex', isAdmin);
+            }
+            if (userBadge && currentUser) {
+                userBadge.textContent = isAdmin
+                    ? `${currentUser.userId} (Admin)`
+                    : `${currentUser.userId} • ${currentUser.ptj}`;
+            }
+
+            if (!currentUser) return;
+
+            const userPtj = isAdmin ? '' : currentUser.ptj;
+            if (!isAdmin) {
+                reportDetails.organizer = userPtj;
+                showAllSummaryPTJ = false;
+            }
+
+            // Kunci dropdown PTJ bagi pengguna jabatan supaya hanya jabatan mereka dipilih
+            const lockSelectToPtj = (selectId, includeAllOption = false) => {
+                const sel = document.getElementById(selectId);
+                if (!sel) return;
+                if (isAdmin) {
+                    sel.disabled = false;
+                    sel.classList.remove('bg-slate-100', 'cursor-not-allowed');
+                } else {
+                    sel.value = userPtj;
+                    sel.disabled = true;
+                    sel.classList.add('bg-slate-100', 'cursor-not-allowed');
+                }
+            };
+
+            lockSelectToPtj('meta-organizer');
+            lockSelectToPtj('rep-organizer');
+            lockSelectToPtj('ringkasan-ptj-filter');
+            lockSelectToPtj('download-ptj-select');
+
+            const toggleAllBtn = document.getElementById('btn-toggle-all-ptj');
+            if (toggleAllBtn && !isAdmin) {
+                toggleAllBtn.classList.add('hidden');
+            }
+
+            updateProceedButtonState();
+            renderRingkasanProgram();
+        }
+
+        async function handleUserLogin(event) {
+            if (event) event.preventDefault();
+            const uidVal = (document.getElementById('login-userid')?.value || '').trim();
+            const pwdVal = (document.getElementById('login-password')?.value || '').trim();
+            const errBox = document.getElementById('login-error-box');
+
+            if (errBox) errBox.classList.add('hidden');
+
+            // Jika senarai akaun belum dimuat turun dari Google Sheets (sandaran jika awan lambat), cuba tarik dahulu
+            if (userAccounts.length <= 1 && getGasWebhookUrl()) {
+                try {
+                    const url = getGasWebhookUrl();
+                    const sep = url.includes('?') ? '&' : '?';
+                    const res = await fetch(`${url}${sep}action=getUsers`);
+                    const data = await res.json();
+                    if (data && data.status === 'success' && Array.isArray(data.users) && data.users.length > 0) {
+                        applySharedUserAccounts(data.users);
+                    }
+                } catch (e) {
+                    // Teruskan semakan dengan senarai sedia ada
+                }
+            }
+
+            const matched = userAccounts.find(
+                u => u.userId.toLowerCase() === uidVal.toLowerCase() && u.password === pwdVal
+            );
+
+            if (!matched) {
+                if (errBox) {
+                    errBox.textContent = 'ID Pengguna atau Kata Laluan tidak sah. Sila cuba lagi atau hubungi Admin Unit Latihan.';
+                    errBox.classList.remove('hidden');
+                }
+                return;
+            }
+
+            currentUser = { ...matched };
+            try {
+                sessionStorage.setItem(SESSION_USER_KEY, JSON.stringify(currentUser));
+            } catch (e) {}
+
+            const loginScreen = document.getElementById('login-screen');
+            if (loginScreen) loginScreen.classList.add('hidden');
+
+            enforceUserDepartmentRestrictions();
+            await refreshRingkasanFromGoogleSheets(true);
+            renderRingkasanProgram();
+
+            if (!isAdminLocked) {
+                switchStep(1);
+            } else {
+                switchStep(5);
+            }
+
+            showToast(
+                isCurrentUserAdmin()
+                    ? `Selamat datang, Admin (${currentUser.userId})!`
+                    : `Log masuk berjaya bagi Jabatan / PTJ: ${currentUser.ptj}`,
+                'success'
+            );
+        }
+        window.handleUserLogin = handleUserLogin;
+
+        function handleUserLogout() {
+            currentUser = null;
+            try {
+                sessionStorage.removeItem(SESSION_USER_KEY);
+            } catch (e) {}
+            resetUploadedFilesAndSession();
+            const loginScreen = document.getElementById('login-screen');
+            if (loginScreen) loginScreen.classList.remove('hidden');
+            const pwdInput = document.getElementById('login-password');
+            if (pwdInput) pwdInput.value = '';
+            showToast('Anda telah log keluar daripada sistem.', 'info');
+        }
+        window.handleUserLogout = handleUserLogout;
+
         function toggleAdminModal(show) {
+            if (!isCurrentUserAdmin()) {
+                showToast('Hanya Admin dibenarkan membuka Panel Kawalan Admin.', 'error');
+                return;
+            }
             const modal = document.getElementById('admin-modal');
             if (!modal) return;
             if (show) {
@@ -2111,6 +2562,7 @@ function doPost(e) {
                 if (adminInput) adminInput.value = currentUrl;
                 const toggleEl = document.getElementById('admin-lock-toggle');
                 if (toggleEl) toggleEl.checked = isAdminLocked;
+                renderAdminUsersTable();
                 updateAdminLockStatusUI();
                 modal.classList.remove('hidden');
                 modal.classList.add('flex');
@@ -2156,6 +2608,10 @@ function doPost(e) {
             fullHtml = fullHtml.replace(
                 /const DEFAULT_ADMIN_LOCKED = (true|false);/,
                 `const DEFAULT_ADMIN_LOCKED = ${Boolean(isAdminLocked)};`
+            );
+            fullHtml = fullHtml.replace(
+                /const DEFAULT_USER_ACCOUNTS = \[[\s\S]*?\];/,
+                `const DEFAULT_USER_ACCOUNTS = ${JSON.stringify(userAccounts, null, 12)};`
             );
 
             const blob = new Blob([fullHtml], { type: 'text/html;charset=utf-8' });
@@ -2221,8 +2677,9 @@ function doPost(e) {
                 if (!container) return;
                 container.querySelectorAll('button, input, select, textarea').forEach(el => {
                     if (el.id === 'meta-organizer') {
-                        el.disabled = false;
-                        el.removeAttribute('disabled');
+                        const allowSelect = !isAdminLocked && isCurrentUserAdmin();
+                        el.disabled = !allowSelect;
+                        if (allowSelect) el.removeAttribute('disabled');
                         return;
                     }
                     if (isAdminLocked) {
@@ -2236,6 +2693,8 @@ function doPost(e) {
                         delete el.dataset.prevDisabled;
                         if (el.id === 'btn-proceed-mapping') {
                             el.disabled = !canProceedToAIMapping();
+                        } else if (el.id === 'rep-organizer') {
+                            el.disabled = !isCurrentUserAdmin();
                         } else {
                             el.disabled = wasDisabled;
                         }
@@ -2265,8 +2724,9 @@ function doPost(e) {
                 });
                 const ptjSelect = document.getElementById('ringkasan-ptj-filter');
                 if (ptjSelect) {
-                    ptjSelect.disabled = false;
-                    ptjSelect.removeAttribute('disabled');
+                    const canSwitchPtj = isCurrentUserAdmin();
+                    ptjSelect.disabled = !canSwitchPtj;
+                    if (canSwitchPtj) ptjSelect.removeAttribute('disabled');
                 }
                 const toggleAllBtn = document.getElementById('btn-toggle-all-ptj');
                 if (toggleAllBtn) {
@@ -3212,19 +3672,24 @@ function doPost(e) {
             editingSummaryCourseId = null;
             editingCourseSnapshot = null;
 
+            const lockedPtj = (!isCurrentUserAdmin() && currentUser?.ptj) ? currentUser.ptj : '';
+
             const clearInput = id => { const el = document.getElementById(id); if (el) el.value = ''; };
             clearInput('primary-file-input');
             clearInput('meta-program-name');
             clearInput('meta-speaker-name');
             clearInput('meta-speaker2-name');
-            clearInput('meta-organizer');
             clearInput('rep-program-name');
-            clearInput('rep-organizer');
             clearInput('rep-prepared-by');
             clearInput('rep-comment-positif');
             clearInput('rep-comment-negatif');
             clearInput('rep-comment-cadangan');
             clearInput('master-search');
+
+            const metaOrgEl = document.getElementById('meta-organizer');
+            const repOrgEl = document.getElementById('rep-organizer');
+            if (metaOrgEl) metaOrgEl.value = lockedPtj;
+            if (repOrgEl) repOrgEl.value = lockedPtj;
 
             document.getElementById('primary-file-info')?.classList.add('hidden');
             document.getElementById('raw-preview-card')?.classList.add('hidden');
@@ -3235,7 +3700,7 @@ function doPost(e) {
             reportDetails.programName = '';
             reportDetails.speaker1Name = '';
             reportDetails.speaker2Name = '';
-            reportDetails.organizer = '';
+            reportDetails.organizer = lockedPtj;
             reportDetails.preparedBy = '';
             reportDetails.reportDate = new Date().toISOString().split('T')[0];
             reportDetails.comments = { positif: [], negatif: [], cadangan: [] };
@@ -3335,6 +3800,11 @@ function doPost(e) {
         }
 
         function toggleShowAllSummaryPTJ() {
+            if (!isCurrentUserAdmin()) {
+                showAllSummaryPTJ = false;
+                renderRingkasanProgram();
+                return;
+            }
             showAllSummaryPTJ = !showAllSummaryPTJ;
             const filterEl = document.getElementById('ringkasan-ptj-filter');
             if (filterEl && showAllSummaryPTJ) {
@@ -3346,6 +3816,9 @@ function doPost(e) {
         }
 
         function onRingkasanPtjFilterChange(selectedPtj) {
+            if (!isCurrentUserAdmin() && currentUser?.ptj) {
+                selectedPtj = currentUser.ptj;
+            }
             const cleaned = String(selectedPtj || '').trim();
             reportDetails.organizer = cleaned;
             showAllSummaryPTJ = cleaned === '';
@@ -3426,7 +3899,10 @@ function doPost(e) {
             const tfoot = document.getElementById('ringkasan-tfoot');
             if (!tbody || !tfoot) return;
 
-            const activePtj = (reportDetails.organizer || '').trim();
+            const isAdmin = isCurrentUserAdmin();
+            const activePtj = (!isAdmin && currentUser?.ptj)
+                ? currentUser.ptj
+                : (reportDetails.organizer || '').trim();
             const combined = [];
 
             if (masterRecords.length > 0) {
@@ -3445,7 +3921,7 @@ function doPost(e) {
 
             savedSummaryCourses.forEach(c => combined.push({ ...c, isActive: false }));
 
-            const visibleList = (activePtj && !showAllSummaryPTJ)
+            const visibleList = (!isAdmin || (activePtj && !showAllSummaryPTJ))
                 ? combined.filter(c => c.isActive || String(c.organizer || '').toLowerCase() === activePtj.toLowerCase())
                 : combined;
 
@@ -3453,7 +3929,7 @@ function doPost(e) {
             const toggleBtn = document.getElementById('btn-toggle-all-ptj');
             const filterSelect = document.getElementById('ringkasan-ptj-filter');
             const printSubtitle = document.getElementById('ringkasan-print-ptj-subtitle');
-            const isFiltered = Boolean(activePtj && !showAllSummaryPTJ);
+            const isFiltered = Boolean(!isAdmin || (activePtj && !showAllSummaryPTJ));
 
             if (filterSelect) filterSelect.value = isFiltered ? activePtj : '';
             if (printSubtitle) {
@@ -3467,7 +3943,7 @@ function doPost(e) {
                     : `Paparan: Semua PTJ / Jabatan (${visibleList.length} program)`;
             }
             if (toggleBtn) {
-                if (activePtj) {
+                if (activePtj && isAdmin) {
                     toggleBtn.classList.remove('hidden');
                     toggleBtn.textContent = showAllSummaryPTJ
                         ? `Tapis PTJ Semasa (${activePtj})`
@@ -3551,13 +4027,15 @@ function doPost(e) {
         // 7B. PTJ AI ANALYSIS & FILTERED EXCEL DOWNLOAD FROM GOOGLE SHEETS
         // =====================================================================
         function getAllAvailableSummaryCourses() {
+            const isAdmin = isCurrentUserAdmin();
+            const restrictedPtj = (!isAdmin && currentUser?.ptj) ? currentUser.ptj.toLowerCase() : '';
             const combined = [];
             if (masterRecords.length > 0) {
                 const s = computeDomainSummary();
                 combined.push({
                     id: 'active_current',
                     courseName: reportDetails.programName || 'Program Semasa (Aktif)',
-                    organizer: (reportDetails.organizer || '').trim() || 'USIM',
+                    organizer: (!isAdmin && currentUser?.ptj) ? currentUser.ptj : ((reportDetails.organizer || '').trim() || 'USIM'),
                     participants: masterRecords.length,
                     minSpeaker: Number(s.speakerMin.toFixed(2)),
                     minContent: Number(s.contentMin.toFixed(2)),
@@ -3568,7 +4046,11 @@ function doPost(e) {
                     comments: JSON.parse(JSON.stringify(reportDetails.comments))
                 });
             }
-            savedSummaryCourses.forEach(c => combined.push(c));
+            savedSummaryCourses.forEach(c => {
+                if (!restrictedPtj || String(c.organizer || '').trim().toLowerCase() === restrictedPtj) {
+                    combined.push(c);
+                }
+            });
             return combined;
         }
 
@@ -3647,9 +4129,13 @@ function doPost(e) {
             const statusEl = document.getElementById('ptj-ai-source-status');
             if (!modal) return;
 
-            const currentFilter = (document.getElementById('ringkasan-ptj-filter')?.value || reportDetails.organizer || '').trim();
+            const isAdmin = isCurrentUserAdmin();
+            const currentFilter = !isAdmin && currentUser?.ptj
+                ? currentUser.ptj
+                : (document.getElementById('ringkasan-ptj-filter')?.value || reportDetails.organizer || '').trim();
             if (selectEl) {
                 selectEl.value = currentFilter || 'ALL';
+                selectEl.disabled = !isAdmin;
             }
 
             modal.classList.remove('hidden');
@@ -3834,6 +4320,16 @@ function doPost(e) {
             const adminUrlEl = document.getElementById('admin-gas-url-input');
             if (adminUrlEl) adminUrlEl.value = savedUrl;
 
+            // Pulihkan sesi log masuk jika pengguna telah log masuk dalam tab semasa
+            try {
+                const rawSessionUser = sessionStorage.getItem(SESSION_USER_KEY);
+                if (rawSessionUser) {
+                    currentUser = JSON.parse(rawSessionUser);
+                }
+            } catch (e) {
+                currentUser = null;
+            }
+
             const setupDropzone = (zoneId, handler) => {
                 const zone = document.getElementById(zoneId);
                 if (!zone) return;
@@ -3857,13 +4353,22 @@ function doPost(e) {
 
             setupDropzone('primary-dropzone', handlePrimaryFileSelect);
 
+            renderAdminUsersTable();
             resetUploadedFilesAndSession();
             renderRingkasanProgram();
-            if (!isAdminLocked) {
-                switchStep(1);
+
+            if (currentUser) {
+                document.getElementById('login-screen')?.classList.add('hidden');
+                enforceUserDepartmentRestrictions();
+                if (!isAdminLocked) {
+                    switchStep(1);
+                }
+                applyAdminLockState();
+                refreshRingkasanFromGoogleSheets(true);
+            } else {
+                document.getElementById('login-screen')?.classList.remove('hidden');
             }
-            applyAdminLockState();
-            refreshRingkasanFromGoogleSheets(true);
+
             if (window.lucide) lucide.createIcons();
         });
     </script>
