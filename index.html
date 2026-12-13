@@ -760,10 +760,10 @@ function doPost(e) {
             <div class="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
                 <div class="flex items-center justify-between">
                     <h4 class="text-sm font-bold text-slate-900">Konfigurasi Google Sheets API (Hantar Automatik)</h4>
-                    <span id="cloud-sync-badge" class="px-2 py-0.5 rounded bg-emerald-100 text-usim-teal text-[10px] font-bold">Sedia</span>
+                    <span id="cloud-sync-badge" class="px-2 py-0.5 rounded bg-emerald-100 text-usim-teal text-[10px] font-bold">Menyambung Awan...</span>
                 </div>
-                <p class="text-xs text-slate-600 leading-relaxed">
-                    Tetapkan URL Google Apps Script Web App di bawah. Untuk memastikan URL ini <strong>kekal apabila dibuka dari telefon atau komputer lain</strong> sebagai fail HTML biasa, klik butang <strong>Muat Turun Fail HTML (URL Terbenam)</strong> dan kongsikan fail tersebut kepada pengguna lain.
+                <p id="cloud-sync-hint" class="text-xs text-slate-600 leading-relaxed">
+                    Tetapkan URL Google Apps Script Web App di bawah dan klik <strong>Simpan Tetapan</strong>. Pautan ini akan disimpan terus ke pangkalan data awan supaya kekal apabila dibuka di GitHub, telefon atau komputer lain.
                 </p>
                 <div class="space-y-2">
                     <label class="block text-[11px] font-bold text-slate-700 uppercase">URL Web App Google Apps Script</label>
@@ -1685,6 +1685,7 @@ function doPost(e) {
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
         import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
         import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getDatabase, ref, set, onValue } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-database.js";
 
         const USER_FIREBASE_CONFIG = {
             apiKey: "AIzaSyC9CoDuL0VpjdkK-MVImIHnXC5ErtjX08E",
@@ -1699,70 +1700,133 @@ function doPost(e) {
 
         async function initSharedCloudSettings() {
             const badge = document.getElementById('cloud-sync-badge');
-            try {
-                const hasEnvConfig = typeof __firebase_config !== 'undefined' && __firebase_config;
-                const firebaseConfig = hasEnvConfig ? JSON.parse(__firebase_config) : USER_FIREBASE_CONFIG;
-                const appId = typeof __app_id !== 'undefined' ? __app_id : 'sistem-penilaian-kehadiran';
+            const hint = document.getElementById('cloud-sync-hint');
+            const hasEnvConfig = typeof __firebase_config !== 'undefined' && __firebase_config;
+            const firebaseConfig = hasEnvConfig ? JSON.parse(__firebase_config) : USER_FIREBASE_CONFIG;
+            const appId = typeof __app_id !== 'undefined' ? __app_id : 'sistem-penilaian-kehadiran';
 
+            const applyIncomingCloudData = (data) => {
+                if (!data) return;
+                if (typeof data.gasWebhookUrl === 'string' && data.gasWebhookUrl.trim() !== '') {
+                    const previousUrl = typeof getGasWebhookUrl === 'function' ? getGasWebhookUrl() : '';
+                    if (typeof applySharedGasUrl === 'function') {
+                        applySharedGasUrl(data.gasWebhookUrl);
+                    }
+                    if (data.gasWebhookUrl !== previousUrl && typeof refreshRingkasanFromGoogleSheets === 'function') {
+                        refreshRingkasanFromGoogleSheets(true);
+                    }
+                }
+                if (typeof data.isAdminLocked === 'boolean' && typeof applySharedAdminLock === 'function') {
+                    applySharedAdminLock(data.isAdminLocked);
+                }
+            };
+
+            try {
                 const app = initializeApp(firebaseConfig);
                 const auth = getAuth(app);
-                const db = getFirestore(app);
 
-                // Sahkan identiti pengguna dahulu sebelum sebarang operasi pangkalan data
-                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-                    await signInWithCustomToken(auth, __initial_auth_token);
-                } else {
-                    await signInAnonymously(auth);
+                // Cuba log masuk secara tanpa nama (Anonymous) terlebih dahulu
+                try {
+                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                        await signInWithCustomToken(auth, __initial_auth_token);
+                    } else {
+                        await signInAnonymously(auth);
+                    }
+                } catch (authErr) {
+                    console.warn('Amaran Auth (meneruskan sambungan awam jika peraturan membenarkan):', authErr.code);
                 }
 
-                const user = auth.currentUser;
-                if (!user) return;
+                const db = getFirestore(app);
+                const rtdb = firebaseConfig.databaseURL ? getDatabase(app) : null;
 
-                if (badge) badge.textContent = 'Awan Aktif (Semua Peranti)';
+                const configDocRef = hasEnvConfig
+                    ? doc(db, 'artifacts', appId, 'public', 'data', 'usim_system_config', 'global_settings')
+                    : doc(db, 'usim_system_config', 'global_settings');
+                const rtdbConfigRef = rtdb ? ref(rtdb, 'usim_system_config/global_settings') : null;
 
-                const configDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'usim_system_config', 'global_settings');
-
-                // Dedahkan fungsi simpan tetapan awan ke skop global untuk dipanggil oleh Panel Admin
-                window.persistSharedCloudConfig = async function(updates) {
-                    if (!auth.currentUser) return;
-                    try {
-                        await setDoc(configDocRef, {
-                            ...updates,
-                            updatedAt: new Date().toISOString(),
-                            updatedBy: auth.currentUser.uid
-                        }, { merge: true });
-                    } catch (err) {
-                        console.error('Ralat menyimpan tetapan awan:', err);
-                        if (typeof showToast === 'function') {
-                            showToast('Gagal menyegerakkan tetapan ke awan: ' + err.message, 'error');
-                        }
+                let cloudConnected = false;
+                const markCloudOnline = (sourceLabel) => {
+                    cloudConnected = true;
+                    if (badge) {
+                        badge.textContent = `Awan Aktif (${sourceLabel})`;
+                        badge.className = 'px-2 py-0.5 rounded bg-emerald-100 text-usim-teal text-[10px] font-bold';
                     }
                 };
 
-                // Dengar perubahan secara masa nyata supaya semua peranti menerima URL GAS & status kunci terkini
+                window.persistSharedCloudConfig = async function(updates) {
+                    const payload = {
+                        ...updates,
+                        updatedAt: new Date().toISOString(),
+                        updatedBy: auth.currentUser ? auth.currentUser.uid : 'public_admin'
+                    };
+                    let savedAnywhere = false;
+                    let lastError = null;
+
+                    try {
+                        await setDoc(configDocRef, payload, { merge: true });
+                        savedAnywhere = true;
+                        markCloudOnline('Firestore');
+                    } catch (err) {
+                        lastError = err;
+                        console.warn('Firestore tulis gagal:', err.code || err.message);
+                    }
+
+                    if (rtdbConfigRef) {
+                        try {
+                            const currentUrl = typeof getGasWebhookUrl === 'function' ? getGasWebhookUrl() : '';
+                            const currentLock = typeof isAdminLocked !== 'undefined' ? Boolean(isAdminLocked) : false;
+                            await set(rtdbConfigRef, {
+                                gasWebhookUrl: updates.gasWebhookUrl !== undefined ? updates.gasWebhookUrl : currentUrl,
+                                isAdminLocked: updates.isAdminLocked !== undefined ? updates.isAdminLocked : currentLock,
+                                updatedAt: payload.updatedAt
+                            });
+                            savedAnywhere = true;
+                            markCloudOnline('Realtime DB');
+                        } catch (rtdbErr) {
+                            lastError = rtdbErr;
+                            console.warn('Realtime DB tulis gagal:', rtdbErr.code || rtdbErr.message);
+                        }
+                    }
+
+                    if (!savedAnywhere && lastError && typeof showToast === 'function') {
+                        showToast('Sekatan Firebase (' + (lastError.code || lastError.message) + '). Sila semak Rules di Firebase Console.', 'error');
+                    }
+                };
+
+                // 1. Dengar perubahan dari Firestore
                 onSnapshot(configDocRef, (snapshot) => {
-                    if (!snapshot.exists()) return;
-                    const data = snapshot.data() || {};
-
-                    if (typeof data.gasWebhookUrl === 'string' && data.gasWebhookUrl.trim() !== '') {
-                        const previousUrl = typeof getGasWebhookUrl === 'function' ? getGasWebhookUrl() : '';
-                        if (typeof applySharedGasUrl === 'function') {
-                            applySharedGasUrl(data.gasWebhookUrl);
-                        }
-                        if (data.gasWebhookUrl !== previousUrl && typeof refreshRingkasanFromGoogleSheets === 'function') {
-                            refreshRingkasanFromGoogleSheets(true);
-                        }
+                    markCloudOnline('Firestore');
+                    if (snapshot.exists()) {
+                        applyIncomingCloudData(snapshot.data());
                     }
-
-                    if (typeof data.isAdminLocked === 'boolean' && typeof applySharedAdminLock === 'function') {
-                        applySharedAdminLock(data.isAdminLocked);
+                }, (err) => {
+                    console.warn('Firestore baca gagal:', err.code || err.message);
+                    if (!cloudConnected && badge) {
+                        badge.textContent = `Ralat Awan (${err.code || 'Semak Rules'})`;
+                        badge.className = 'px-2 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-bold';
                     }
-                }, (error) => {
-                    console.error('Ralat mendengar tetapan awan:', error);
                 });
+
+                // 2. Dengar perubahan dari Realtime Database (sandaran pantas untuk GitHub Pages)
+                if (rtdbConfigRef) {
+                    onValue(rtdbConfigRef, (snapshot) => {
+                        markCloudOnline('Awan Aktif');
+                        if (snapshot.exists()) {
+                            applyIncomingCloudData(snapshot.val());
+                        }
+                    }, (err) => {
+                        console.warn('Realtime DB baca gagal:', err.code || err.message);
+                    });
+                }
             } catch (err) {
                 console.warn('Penyegerakan awan tidak aktif:', err);
-                if (badge) badge.textContent = 'Mod Fail / Terbenam';
+                if (badge) {
+                    badge.textContent = `Mod Fail (${err.code || 'Luar Talian'})`;
+                    badge.className = 'px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold';
+                }
+                if (hint) {
+                    hint.innerHTML = `Sambungan awan gagal (<code>${err.message}</code>). Pastikan <strong>Anonymous Auth</strong> dan <strong>Firestore / Realtime Database Rules</strong> diaktifkan di Firebase Console.`;
+                }
             }
         }
 
