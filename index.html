@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Sistem Penilaian &amp; Kehadiran  Program Latihan USIM</title>
+    <title>Sistem Penilaian &amp; Kehadiran Program Latihan USIM</title>
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
     <!-- SheetJS (XLSX) for Bulk Excel/CSV Reading & Writing -->
@@ -187,14 +187,12 @@ function doGet(e) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var action = (e &amp;&amp; e.parameter &amp;&amp; e.parameter.action) || "";
 
-  // Muat turun pukal helaian Ringkasan Program (ditapis mengikut PTJ) &amp; semua helaian lain yang berkaitan dengan PTJ tersebut
   if (action === "exportPtjSheets") {
     var targetPtj = String((e &amp;&amp; e.parameter &amp;&amp; e.parameter.ptj) || "ALL").trim();
     var targetLower = targetPtj.toLowerCase();
     var sheetsPayload = [];
     var matchedPrograms = [];
 
-    // 1. Bina helaian Ringkasan Program khusus untuk PTJ dipilih
     var sheetRPExp = ss.getSheetByName("Ringkasan Program");
     var filteredRpRows = [
       ["BORANG PENILAIAN PELAKSANAAN KURSUS DAN LATIHAN - ANJURAN / PTJ: " + (targetPtj === "ALL" ? "SEMUA PTJ" : targetPtj), "", "", "", "", "", "", ""],
@@ -229,7 +227,6 @@ function doGet(e) {
       rows: filteredRpRows
     });
 
-    // 2. Ambil semua helaian lain dalam Google Sheets yang berkaitan dengan PTJ atau kursus PTJ tersebut
     var allSheets = ss.getSheets();
     allSheets.forEach(function(sh) {
       var sName = sh.getName();
@@ -324,7 +321,6 @@ function doGet(e) {
             }
           }
         }
-        // Sandaran: jika kiraan Staf USIM / Bukan Staf belum direkod dalam Analisis Program, kira terus dari helaian Kehadiran & Markah
         if (courseObj.stafCount === undefined &amp;&amp; courseObj.nonStafCount === undefined) {
           var kmSheet = ss.getSheetByName(sanitizeSheetName("Kehadiran &amp; Markah", org, name));
           if (kmSheet &amp;&amp; kmSheet.getLastRow() &gt;= 2) {
@@ -1677,6 +1673,82 @@ function doPost(e) {
     </footer>
 
     <!-- ======================================================================= -->
+    <!-- CLOUD SYNC MODULE FOR SHARED ADMIN SETTINGS (CROSS-DEVICE PERSISTENCE)  -->
+    <!-- ======================================================================= -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        async function initSharedCloudSettings() {
+            try {
+                if (typeof __firebase_config === 'undefined' || !__firebase_config) return;
+                const firebaseConfig = JSON.parse(__firebase_config);
+                const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+                const app = initializeApp(firebaseConfig);
+                const auth = getAuth(app);
+                const db = getFirestore(app);
+
+                // Sahkan identiti pengguna dahulu sebelum sebarang operasi pangkalan data
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                const user = auth.currentUser;
+                if (!user) return;
+
+                const configDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'usim_system_config', 'global_settings');
+
+                // Dedahkan fungsi simpan tetapan awan ke skop global untuk dipanggil oleh Panel Admin
+                window.persistSharedCloudConfig = async function(updates) {
+                    if (!auth.currentUser) return;
+                    try {
+                        await setDoc(configDocRef, {
+                            ...updates,
+                            updatedAt: new Date().toISOString(),
+                            updatedBy: auth.currentUser.uid
+                        }, { merge: true });
+                    } catch (err) {
+                        console.error('Ralat menyimpan tetapan awan:', err);
+                        if (typeof showToast === 'function') {
+                            showToast('Gagal menyegerakkan tetapan ke awan: ' + err.message, 'error');
+                        }
+                    }
+                };
+
+                // Dengar perubahan secara masa nyata supaya semua peranti menerima URL GAS & status kunci terkini
+                onSnapshot(configDocRef, (snapshot) => {
+                    if (!snapshot.exists()) return;
+                    const data = snapshot.data() || {};
+
+                    if (typeof data.gasWebhookUrl === 'string') {
+                        const previousUrl = typeof getGasWebhookUrl === 'function' ? getGasWebhookUrl() : '';
+                        if (typeof applySharedGasUrl === 'function') {
+                            applySharedGasUrl(data.gasWebhookUrl);
+                        }
+                        if (data.gasWebhookUrl && data.gasWebhookUrl !== previousUrl && typeof refreshRingkasanFromGoogleSheets === 'function') {
+                            refreshRingkasanFromGoogleSheets(true);
+                        }
+                    }
+
+                    if (typeof data.isAdminLocked === 'boolean' && typeof applySharedAdminLock === 'function') {
+                        applySharedAdminLock(data.isAdminLocked);
+                    }
+                }, (error) => {
+                    console.error('Ralat mendengar tetapan awan:', error);
+                });
+            } catch (err) {
+                console.warn('Penyegerakan awan tidak aktif:', err);
+            }
+        }
+
+        initSharedCloudSettings();
+    </script>
+
+    <!-- ======================================================================= -->
     <!-- APPLICATION LOGIC                                                       -->
     <!-- ======================================================================= -->
     <script>
@@ -1694,9 +1766,7 @@ function doPost(e) {
 
         let columnMapping = {};
         let masterRecords = [];
-        const STORAGE_KEY_SUMMARY = 'usim_ringkasan_courses_v1';
-        const STORAGE_KEY_GAS_URL = 'usim_gas_webhook_url_v1';
-        const STORAGE_KEY_ADMIN_LOCK = 'usim_admin_lock_mode_v1';
+        let sharedGasWebhookUrl = '';
         let savedSummaryCourses = [];
         let showAllSummaryPTJ = false;
         let isAdminLocked = false;
@@ -1773,15 +1843,6 @@ function doPost(e) {
             }
         }
         window.closeTabGuideModal = closeTabGuideModal;
-
-        try {
-            const rawSaved = localStorage.getItem(STORAGE_KEY_SUMMARY);
-            if (rawSaved) savedSummaryCourses = JSON.parse(rawSaved) || [];
-            isAdminLocked = localStorage.getItem(STORAGE_KEY_ADMIN_LOCK) === 'true';
-        } catch (e) {
-            savedSummaryCourses = [];
-            isAdminLocked = false;
-        }
 
         const SPEAKER_1_COLS = [
             { key: 'q1', col: 'F', group: 'Penceramah 1', short: 'P1: Penyampaian', label: 'Penceramah 1 : [Penyampaian oleh tenaga pengajar adalah baik, jelas dan mudah difahami]' },
@@ -1925,25 +1986,27 @@ function doPost(e) {
             showToast('Kod Google Apps Script berjaya disalin!', 'success');
         }
 
+        function applySharedGasUrl(url) {
+            const cleaned = String(url || '').trim();
+            sharedGasWebhookUrl = cleaned;
+            const adminInput = document.getElementById('admin-gas-url-input');
+            if (adminInput && adminInput.value.trim() !== cleaned) {
+                adminInput.value = cleaned;
+            }
+        }
+
         function saveGasWebhookUrl(url) {
             const cleaned = String(url || '').trim();
-            try {
-                localStorage.setItem(STORAGE_KEY_GAS_URL, cleaned);
-            } catch (e) {
-                console.warn('Gagal menyimpan URL GAS:', e);
+            applySharedGasUrl(cleaned);
+            if (typeof window.persistSharedCloudConfig === 'function') {
+                window.persistSharedCloudConfig({ gasWebhookUrl: cleaned });
             }
-            const adminInput = document.getElementById('admin-gas-url-input');
-            if (adminInput && adminInput.value.trim() !== cleaned) adminInput.value = cleaned;
         }
 
         function getGasWebhookUrl() {
             const adminVal = document.getElementById('admin-gas-url-input')?.value.trim();
             if (adminVal) return adminVal;
-            try {
-                return localStorage.getItem(STORAGE_KEY_GAS_URL) || '';
-            } catch (e) {
-                return '';
-            }
+            return sharedGasWebhookUrl || '';
         }
 
         function toggleAdminModal(show) {
@@ -1969,7 +2032,12 @@ function doPost(e) {
             const adminInput = document.getElementById('admin-gas-url-input');
             const newUrl = adminInput ? adminInput.value.trim() : '';
             saveGasWebhookUrl(newUrl);
-            showToast(newUrl ? 'URL Google Sheets API berjaya disimpan dan dikekalkan.' : 'URL Google Sheets API telah dikosongkan.', 'success');
+            showToast(
+                newUrl
+                    ? 'URL Google Sheets API berjaya disimpan secara kekal untuk semua peranti.'
+                    : 'URL Google Sheets API telah dikosongkan untuk semua peranti.',
+                'success'
+            );
         }
 
         function openGasScriptFromAdmin() {
@@ -2080,17 +2148,24 @@ function doPost(e) {
             }
         }
 
+        function applySharedAdminLock(locked) {
+            const nextState = Boolean(locked);
+            if (isAdminLocked === nextState) return;
+            isAdminLocked = nextState;
+            const toggleEl = document.getElementById('admin-lock-toggle');
+            if (toggleEl) toggleEl.checked = isAdminLocked;
+            applyAdminLockState();
+        }
+
         function setAdminLockMode(locked) {
             isAdminLocked = Boolean(locked);
-            try {
-                localStorage.setItem(STORAGE_KEY_ADMIN_LOCK, String(isAdminLocked));
-            } catch (e) {
-                console.warn('Gagal menyimpan status kunci admin:', e);
+            if (typeof window.persistSharedCloudConfig === 'function') {
+                window.persistSharedCloudConfig({ isAdminLocked: isAdminLocked });
             }
             applyAdminLockState();
             showToast(
                 isAdminLocked
-                    ? 'Mod Kunci Admin diaktifkan. Semua tindakan kecuali Ringkasan Program telah dinyahaktifkan.'
+                    ? 'Mod Kunci Admin diaktifkan untuk semua peranti. Semua tindakan kecuali Ringkasan Program telah dinyahaktifkan.'
                     : 'Mod Kunci Admin dinyahaktifkan. Semua tindakan sistem dibuka semula.',
                 isAdminLocked ? 'info' : 'success'
             );
@@ -2370,7 +2445,6 @@ function doPost(e) {
             columnMapping.timestamp = findBestMatch([/timestamp|masa\s*hantar|completion\s*time|start\s*time|tarikh/]);
             columnMapping.category = findBestMatch([/kategori|seksyen\s*a|maklumat\s*peserta|status\s*peserta|jawatan/]);
             columnMapping.fullName = findBestMatch([/nama\s*penuh|full\s*name|\bnama\b/]);
-            // Utamakan lajur "No. Matrik/ Staf" atau "No. Pekerja" berbanding lajur "ID" sistem Microsoft Forms
             columnMapping.idNumber = findBestMatch([
                 /no\.?\s*matrik|matrik\s*\/?\s*staf|no\.?\s*staf|no\.?\s*pekerja/,
                 /matrik|staf|staff/,
@@ -2992,11 +3066,7 @@ function doPost(e) {
         // 7. HELAIAN 3: RINGKASAN PROGRAM & GOOGLE SHEETS SYNC
         // =====================================================================
         function persistSummaryCourses() {
-            try {
-                localStorage.setItem(STORAGE_KEY_SUMMARY, JSON.stringify(savedSummaryCourses));
-            } catch (e) {
-                console.warn('Gagal menyimpan senarai program:', e);
-            }
+            // Senarai kursus disegerakkan terus dengan Google Sheets secara masa nyata
         }
 
         function resetUploadedFilesAndSession() {
